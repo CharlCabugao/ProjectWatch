@@ -1,0 +1,1422 @@
+START OF FILE user_page.php ---
+<?php
+// user_page.php
+ini_set('session.gc_maxlifetime', '2592000');
+session_start([
+    'cookie_lifetime' => 2592000,
+    'cookie_httponly' => true,
+    'cookie_samesite' => 'Lax'
+]);
+require_once 'db.php';
+
+class UserPageController {
+    private PDO $pdo;
+    private array $currentUser = [];
+    private array $postTypes   = [];
+    private const IDLE_TIMEOUT_SECONDS = 1800; // 30 minutes
+
+    public function __construct(PDO $pdo) {
+        $this->pdo = $pdo;
+        $this->validateSession();
+        $this->loadData();
+    }
+
+    private function validateSession(): void {
+        if (!isset($_SESSION['role'], $_SESSION['user_id'], $_SESSION['session_token']) || $_SESSION['role'] !== 'user') {
+            $deviceToken = trim((string)($_COOKIE['pwdb_user_token'] ?? ''));
+            if ($deviceToken === '') {
+                $this->redirectToLogin(false);
+            }
+
+            $tokenStmt = $this->pdo->prepare("
+                SELECT s.user_id, s.session_token, u.username,
+                       COALESCE(TIMESTAMPDIFF(SECOND, s.last_active, NOW()), 0) AS idle_seconds
+                FROM user_sessions_tbl s
+                JOIN user_accounts_tbl u ON s.user_id = u.user_id
+                WHERE s.session_token = ?
+                  AND s.is_logged_in = 1
+                LIMIT 1
+            ");
+            $tokenStmt->execute([$deviceToken]);
+            $recovered = $tokenStmt->fetch();
+
+            if (!$recovered) {
+                $this->expireDeviceCookie();
+                $this->redirectToLogin(false);
+            }
+
+            if ((int)$recovered['idle_seconds'] >= self::IDLE_TIMEOUT_SECONDS) {
+                $this->invalidateUserSession((int)$recovered['user_id'], (string)$recovered['session_token']);
+                $this->redirectToLogin(true);
+            }
+
+            session_regenerate_id(true);
+            $_SESSION['role']          = 'user';
+            $_SESSION['user_id']       = (int)$recovered['user_id'];
+            $_SESSION['username']      = $recovered['username'];
+            $_SESSION['session_token'] = $recovered['session_token'];
+        }
+
+        $uid   = (int)$_SESSION['user_id'];
+        $token = (string)$_SESSION['session_token'];
+
+        $stmt = $this->pdo->prepare("
+            SELECT session_token, is_logged_in,
+                   COALESCE(TIMESTAMPDIFF(SECOND, last_active, NOW()), 0) AS idle_seconds
+            FROM user_sessions_tbl
+            WHERE user_id = ?
+            LIMIT 1
+        ");
+        $stmt->execute([$uid]);
+        $sess = $stmt->fetch();
+
+        if (!$sess || (int)$sess['is_logged_in'] !== 1 || !hash_equals((string)$sess['session_token'], $token)) {
+            $this->expireDeviceCookie();
+            $this->redirectToLogin(false);
+        }
+
+        if ((int)$sess['idle_seconds'] >= self::IDLE_TIMEOUT_SECONDS) {
+            $this->invalidateUserSession($uid, $token);
+            $this->redirectToLogin(true);
+        }
+
+        $this->pdo->prepare("UPDATE user_sessions_tbl SET last_active = NOW() WHERE user_id = ?")->execute([$uid]);
+    }
+
+    private function invalidateUserSession(int $userId, string $token): void {
+        try {
+            $this->pdo->prepare("
+                UPDATE user_sessions_tbl
+                SET is_logged_in = 0, session_token = NULL
+                WHERE user_id = ? AND session_token = ?
+            ")->execute([$userId, $token]);
+        } catch (Throwable $e) {
+            error_log("User page idle termination error: " . $e->getMessage());
+        }
+        $this->expireDeviceCookie();
+    }
+
+    private function expireDeviceCookie(): void {
+        $isSecure = (!empty($_SERVER['HTTPS']) && $_SERVER['HTTPS'] !== 'off');
+        setcookie('pwdb_user_token', '', [
+            'expires'  => time() - 86400,
+            'path'     => '/',
+            'domain'   => '',
+            'secure'   => $isSecure,
+            'httponly' => true,
+            'samesite' => 'Lax'
+        ]);
+    }
+
+    private function redirectToLogin(bool $expired): void {
+        $_SESSION = [];
+        if (session_status() === PHP_SESSION_ACTIVE) {
+            session_unset();
+            session_destroy();
+        }
+        header('Location: index.php' . ($expired ? '?expired=1' : ''));
+        exit;
+    }
+
+    private function loadData(): void {
+        $stmt = $this->pdo->prepare("SELECT user_id, fname, lname, username, address, created_at FROM user_accounts_tbl WHERE user_id = ? LIMIT 1");
+        $stmt->execute([(int)$_SESSION['user_id']]);
+        $this->currentUser = $stmt->fetch() ?: [];
+        if (!$this->currentUser) {
+            header("Location: logout.php?scope=user");
+            exit;
+        }
+        $this->postTypes = $this->pdo->query("SELECT * FROM post_types_tbl WHERE is_active = 1 ORDER BY type_name ASC")->fetchAll() ?: [];
+    }
+
+    public function getCurrentUser(): array { return $this->currentUser; }
+    public function getPostTypes(): array { return $this->postTypes; }
+}
+
+$page = new UserPageController($pdo);
+$currentUser = $page->getCurrentUser();
+$postTypes = $page->getPostTypes();
+?>
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
+    <title>PWDB Portal | Barangay San Miguel</title>
+    <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" integrity="sha256-p4NxAoJBhIIN+hmNHrzRCf9tD/miZyoHS5obTRR9BMY=" crossorigin=""/>
+    <link rel="stylesheet" href="https://unpkg.com/leaflet.markercluster@1.5.3/dist/MarkerCluster.css"/>
+    <link rel="stylesheet" href="https://unpkg.com/leaflet.markercluster@1.5.3/dist/MarkerCluster.Default.css"/>
+
+    <style>
+        :root {
+            --bg-canvas: #f8fafc; --bg-surface: #ffffff; --bg-muted: #f1f5f9;
+            --sidebar-bg: #0f172a; --sidebar-hover: #1e293b; --sidebar-active: #2563eb;
+            --text-primary: #0f172a; --text-secondary: #475569; --text-muted: #64748b;
+            --border-color: #e2e8f0; --primary: #2563eb; --primary-hover: #1d4ed8;
+            --indigo: #4f46e5; --success: #16a34a; --warning: #d97706; --danger: #dc2626;
+            --sidebar-width: 248px;
+        }
+
+        * { box-sizing: border-box; margin: 0; padding: 0; font-family: "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; }
+        body { background: var(--bg-canvas); color: var(--text-primary); min-height: 100vh; display: flex; }
+
+        .app-sidebar { width: var(--sidebar-width); background: var(--sidebar-bg); color: #f8fafc; display: flex; flex-direction: column; position: fixed; top: 0; left: 0; bottom: 0; z-index: 1600; transition: transform 0.22s ease; border-right: 1px solid #1e293b; }
+        .sidebar-brand { padding: 20px 18px; border-bottom: 1px solid rgba(255,255,255,0.08); display: flex; flex-direction: column; gap: 4px; }
+        .sidebar-brand-title { font-size: 18px; font-weight: 800; color: #fff; letter-spacing: -0.3px; }
+        .sidebar-brand-sub { font-size: 11px; color: #94a3b8; font-weight: 600; text-transform: uppercase; letter-spacing: 0.4px; }
+        .sidebar-nav { flex: 1; padding: 14px 12px; display: flex; flex-direction: column; gap: 4px; overflow-y: auto; }
+        .nav-tab-btn { width: 100%; border: none; background: transparent; padding: 11px 14px; border-radius: 8px; font-weight: 600; font-size: 14px; color: #cbd5e1; cursor: pointer; transition: 0.15s; display: flex; align-items: center; gap: 10px; text-align: left; }
+        .nav-tab-btn:hover { background: var(--sidebar-hover); color: #ffffff; }
+        .nav-tab-btn.active { background: var(--sidebar-active); color: #ffffff; box-shadow: 0 4px 12px rgba(37, 99, 235, 0.35); }
+        .sidebar-footer { padding: 14px 16px; border-top: 1px solid rgba(255,255,255,0.08); background: rgba(15, 23, 42, 0.6); display: flex; flex-direction: column; gap: 10px; }
+        .sidebar-user-card { display: flex; align-items: center; gap: 10px; }
+        .sidebar-avatar { width: 34px; height: 34px; border-radius: 50%; background: var(--primary); color: #fff; font-weight: 800; font-size: 14px; display: flex; align-items: center; justify-content: center; flex-shrink: 0; }
+        .sidebar-user-info { overflow: hidden; }
+        .sidebar-user-name { font-size: 13px; font-weight: 700; color: #f8fafc; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+        .sidebar-user-handle { font-size: 11px; color: #94a3b8; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+        .logout-btn { display: block; text-align: center; padding: 8px 12px; background: rgba(220, 38, 38, 0.15); color: #fca5a5; border: 1px solid rgba(220, 38, 38, 0.35); text-decoration: none; border-radius: 8px; font-size: 13px; font-weight: 700; transition: 0.15s; }
+        .logout-btn:hover { background: var(--danger); color: #fff; border-color: var(--danger); }
+        .sidebar-backdrop { display: none; position: fixed; inset: 0; background: rgba(15, 23, 42, 0.55); z-index: 1550; }
+        .sidebar-backdrop.open { display: block; }
+
+        .app-shell { flex: 1; margin-left: var(--sidebar-width); min-width: 0; display: flex; flex-direction: column; min-height: 100vh; }
+        .topbar { height: 60px; background: var(--bg-surface); border-bottom: 1px solid var(--border-color); display: flex; align-items: center; justify-content: space-between; padding: 0 24px; position: sticky; top: 0; z-index: 1400; }
+        .topbar-left { display: flex; align-items: center; gap: 12px; }
+        .topbar-right { display: flex; align-items: center; gap: 12px; }
+        .topbar-title { font-size: 16px; font-weight: 800; color: var(--text-primary); letter-spacing: -0.2px; }
+        .topbar-badge { font-size: 12px; color: var(--text-secondary); background: var(--bg-muted); padding: 4px 10px; border-radius: 999px; font-weight: 600; }
+        .hamburger-btn { display: none; align-items: center; justify-content: center; width: 38px; height: 38px; border: 1px solid var(--border-color); border-radius: 8px; background: #fff; color: var(--text-primary); font-size: 20px; cursor: pointer; line-height: 1; }
+
+        @media (max-width: 860px) {
+            .app-sidebar { transform: translateX(-100%); }
+            .app-sidebar.open { transform: translateX(0); }
+            .app-shell { margin-left: 0; }
+            .hamburger-btn { display: inline-flex; }
+            .topbar { padding: 0 14px; }
+            .topbar-badge { display: none; }
+        }
+
+        /* Notification Bell & Dropdown */
+        .notif-wrap { position: relative; }
+        .notif-bell-btn { position: relative; background: #fff; border: 1px solid var(--border-color); border-radius: 8px; width: 38px; height: 38px; display: inline-flex; align-items: center; justify-content: center; font-size: 17px; cursor: pointer; transition: 0.15s; }
+        .notif-bell-btn:hover { background: var(--bg-muted); border-color: var(--primary); }
+        .notif-badge { position: absolute; top: -5px; right: -5px; background: var(--danger); color: #fff; font-size: 10px; font-weight: 800; min-width: 18px; height: 18px; border-radius: 999px; display: none; align-items: center; justify-content: center; padding: 0 4px; border: 2px solid #fff; }
+        .notif-badge.visible { display: inline-flex; }
+        .notif-dropdown { display: none; position: absolute; top: calc(100% + 8px); right: 0; width: 330px; max-width: 90vw; background: #fff; border: 1px solid var(--border-color); border-radius: 12px; box-shadow: 0 14px 32px rgba(15, 23, 42, 0.16); z-index: 1700; overflow: hidden; }
+        .notif-dropdown.open { display: block; }
+        .notif-header { padding: 12px 14px; background: #f8fafc; border-bottom: 1px solid var(--border-color); display: flex; justify-content: space-between; align-items: center; font-size: 13px; font-weight: 700; }
+        .notif-mark-btn { background: none; border: none; color: var(--primary); font-size: 11px; font-weight: 700; cursor: pointer; }
+        .notif-list { max-height: 320px; overflow-y: auto; }
+        .notif-item { padding: 11px 14px; border-bottom: 1px solid var(--border-color); font-size: 12px; }
+        .notif-item.unread { background: #eff6ff; }
+        .notif-item-title { font-weight: 700; color: var(--text-primary); margin-bottom: 3px; }
+        .notif-item-msg { color: var(--text-secondary); line-height: 1.4; white-space: pre-line; }
+        .notif-item-time { color: var(--text-muted); font-size: 10px; margin-top: 4px; }
+        .notif-toast { position: fixed; bottom: 24px; left: 268px; background: #0f172a; color: #fff; padding: 12px 16px; border-radius: 10px; box-shadow: 0 10px 25px rgba(15, 23, 42, 0.35); font-size: 13px; z-index: 2500; display: none; max-width: 340px; border-left: 4px solid var(--primary); }
+        .notif-toast.show { display: block; }
+        @media (max-width: 860px) { .notif-toast { left: 16px; right: 16px; max-width: none; } }
+
+        .main-container { flex: 1; max-width: 1180px; width: 100%; margin: 20px auto; padding: 0 18px; }
+        .view-section { display: none; }
+        .view-section.active { display: block; }
+        .dashboard-container { display: flex; flex-direction: column; gap: 20px; }
+        .map-card { background: var(--bg-surface); border-radius: 12px; box-shadow: 0 2px 10px rgba(15, 23, 42, 0.05); overflow: hidden; border: 1px solid var(--border-color); position: relative; z-index: 1; }
+        .map-header { padding: 12px 20px; font-size: 14px; font-weight: 700; background: #fcfcfd; border-bottom: 1px solid var(--border-color); display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 8px; }
+        #dashboardMap { height: 390px; width: 100%; position: relative; z-index: 1; }
+        #pickerMap, #editPickerMap { height: 210px; width: 100%; border-radius: 8px; border: 1px solid #cbd5e1; margin: 4px 0 10px 0; position: relative; z-index: 1; }
+
+        .map-organizer-wrapper { background: #fcfcfd; border-top: 1px solid var(--border-color); }
+        .map-organizer-header { padding: 10px 20px; background: #f8fafc; border-bottom: 1px solid var(--border-color); display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 8px; }
+        .map-organizer-title { font-size: 13px; font-weight: 700; color: var(--text-primary); display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+        .feed-tabs-bar { display: flex; flex-direction: column; gap: 10px; padding: 14px 20px; background: #fcfcfd; }
+        .organizer-row { display: flex; align-items: center; flex-wrap: wrap; gap: 7px; }
+        .organizer-label { font-size: 11px; font-weight: 700; text-transform: uppercase; color: var(--text-muted); min-width: 88px; letter-spacing: 0.4px; }
+        .feed-tab-btn { padding: 5px 11px; border: 1px solid #cbd5e1; border-radius: 20px; background: #fff; color: var(--text-secondary); font-size: 12px; font-weight: 600; cursor: pointer; display: inline-flex; align-items: center; gap: 5px; transition: 0.15s; }
+        .feed-tab-btn:hover { background: #eff6ff; border-color: var(--primary); color: var(--primary); }
+        .feed-tab-btn.active { background: var(--primary); color: #fff; border-color: var(--primary); }
+        .feed-tab-btn.tab-completed.active { background: var(--success); border-color: var(--success); color: #fff; }
+        .feed-tab-count { background: rgba(15, 23, 42, 0.08); padding: 1px 6px; border-radius: 10px; font-size: 11px; font-weight: 700; }
+        .feed-tab-btn.active .feed-tab-count { background: rgba(255,255,255,0.25); color: #fff; }
+        .type-dot { width: 8px; height: 8px; border-radius: 50%; display: inline-block; flex-shrink: 0; border: 1px solid rgba(0,0,0,0.15); }
+        .feed-tab-btn.active .type-dot { border-color: rgba(255,255,255,0.8); }
+        .btn-reset-organizer { padding: 4px 10px; font-size: 11px; font-weight: 600; border-radius: 14px; border: 1px solid #cbd5e1; background: #fff; color: var(--text-secondary); cursor: pointer; }
+
+        .feed-container { display: flex; flex-direction: column; gap: 15px; }
+        .filter-card { background: var(--bg-surface); padding: 15px 20px; border-radius: 12px; border: 1px solid var(--border-color); display: flex; flex-wrap: wrap; gap: 12px; align-items: center; }
+        .filter-group { display: flex; align-items: center; gap: 6px; font-size: 13px; font-weight: 600; color: var(--text-secondary); }
+        .filter-select { padding: 6px 10px; border: 1px solid #cbd5e1; border-radius: 8px; font-size: 13px; background: #fff; outline: none; color: var(--text-primary); }
+
+        .collapsible-search-wrap { display: inline-flex; align-items: center; position: relative; }
+        .search-trigger-btn { display: inline-flex; align-items: center; gap: 6px; padding: 6px 12px; background: #fff; border: 1px solid #cbd5e1; border-radius: 20px; color: var(--text-secondary); font-size: 13px; font-weight: 600; cursor: pointer; white-space: nowrap; }
+        .search-trigger-btn.has-query { background: #eff6ff; color: var(--primary); border-color: var(--primary); }
+        .search-expand-box { display: none; align-items: center; background: #fff; border: 1px solid var(--primary); border-radius: 20px; padding: 2px 4px 2px 10px; }
+        .search-expand-box.active { display: inline-flex; }
+        .search-expand-input { border: none; outline: none; font-size: 13px; color: var(--text-primary); background: transparent; width: 170px; padding: 4px 6px; }
+        .search-expand-submit { background: var(--primary); color: #fff; border: none; border-radius: 14px; padding: 5px 12px; font-size: 12px; font-weight: 600; cursor: pointer; }
+        .search-expand-close { background: none; border: none; color: var(--text-muted); font-size: 17px; padding: 2px 6px; cursor: pointer; }
+
+        .post-card { background: var(--bg-surface); border-radius: 12px; border: 1px solid var(--border-color); box-shadow: 0 2px 8px rgba(15, 23, 42, 0.04); padding: 20px; transition: 0.2s; position: relative; }
+        .post-card.highlighted { border-color: var(--primary); box-shadow: 0 0 14px rgba(37, 99, 235, 0.35); }
+        .post-header { display: flex; justify-content: space-between; align-items: flex-start; margin-bottom: 10px; gap: 10px; flex-wrap: wrap; }
+        .post-title { font-size: 17px; font-weight: 700; color: var(--text-primary); word-break: break-word; }
+        .post-meta { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 12px; font-size: 12px; align-items: center; }
+        .badge { padding: 3px 8px; border-radius: 6px; font-weight: 700; text-transform: uppercase; font-size: 11px; display: inline-flex; align-items: center; }
+        .badge-type { color: #fff; }
+        .badge-manager { background: var(--indigo); color: #fff; }
+        .badge-status-unaddressed { background: var(--bg-muted); color: var(--text-secondary); border: 1px solid #cbd5e1; }
+        .badge-status-acknowledged { background: #eef2ff; color: #4338ca; border: 1px solid #c7d2fe; }
+        .badge-status-ongoing { background: #eff6ff; color: #1d4ed8; border: 1px solid #bfdbfe; }
+        .badge-status-halted { background: #fffbeb; color: #b45309; border: 1px solid #fde68a; }
+        .badge-status-resolved { background: #f0fdf4; color: #15803d; border: 1px solid #bbf7d0; }
+        .badge-status-dismissed, .badge-status-rejected { background: #fef2f2; color: #b91c1c; border: 1px solid #fecaca; }
+        .badge-verified { background: #f0fdf4; color: #15803d; border: 1px solid #bbf7d0; }
+        .badge-unverified { background: #fffbeb; color: #b45309; border: 1px solid #fde68a; }
+        .badge-dismissed { background: #fef2f2; color: #b91c1c; border: 1px solid #fecaca; }
+        .badge-stage { background: var(--indigo); color: #fff; border-radius: 6px; font-weight: 700; font-size: 11px; }
+        .badge-author { background: var(--bg-muted); color: var(--text-primary); font-weight: 700; border: 1px solid var(--border-color); }
+        .post-description { font-size: 14px; line-height: 1.55; color: #334155; margin-bottom: 12px; word-break: break-word; }
+        .post-explanation { background: #f8fafc; padding: 10px 12px; border-left: 3px solid var(--primary); font-size: 13px; color: var(--text-secondary); margin-bottom: 12px; border-radius: 0 6px 6px 0; }
+        .gdrive-btn { display: inline-flex; align-items: center; gap: 6px; padding: 6px 12px; background: #eff6ff; border: 1px solid #bfdbfe; border-radius: 8px; font-size: 12px; font-weight: 600; color: var(--primary); text-decoration: none; }
+
+        .media-preview-box { margin-bottom: 15px; display: flex; flex-direction: column; gap: 8px; }
+        .media-preview-img { max-width: 100%; max-height: 320px; width: auto; border-radius: 8px; border: 1px solid var(--border-color); object-fit: contain; background: #f8fafc; align-self: flex-start; }
+        .media-preview-video { max-width: 100%; max-height: 320px; border-radius: 8px; border: 1px solid var(--border-color); background: #000; }
+        .media-preview-actions { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+        .media-toggle-group { display: flex; gap: 8px; margin-bottom: 8px; flex-wrap: wrap; }
+        .media-toggle-btn { flex: 1; padding: 7px 10px; border: 1px solid #cbd5e1; border-radius: 8px; background: #f8fafc; color: var(--text-secondary); font-size: 12px; font-weight: 600; cursor: pointer; text-align: center; }
+        .media-toggle-btn.active { background: #eff6ff; border-color: var(--primary); color: var(--primary); font-weight: 700; }
+        .media-hint { display: block; margin-top: 4px; font-size: 11px; color: var(--text-muted); line-height: 1.35; }
+        .media-hint.error-hint { color: var(--danger); font-weight: 600; }
+
+        .post-actions { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; border-top: 1px solid var(--border-color); padding-top: 12px; gap: 10px; }
+        .btn-action { display: inline-flex; align-items: center; gap: 5px; padding: 6px 12px; border-radius: 8px; border: 1px solid #cbd5e1; background: #fff; cursor: pointer; font-size: 13px; font-weight: 600; color: var(--text-secondary); }
+        .btn-action.btn-icon-stat { padding: 6px 10px; min-width: 48px; justify-content: center; }
+        .btn-action.active-up { background: #f0fdf4; border-color: var(--success); color: var(--success); }
+        .btn-action.active-down { background: #fef2f2; border-color: var(--danger); color: var(--danger); }
+        .btn-action.btn-edit { border-color: var(--primary); color: var(--primary); background: #eff6ff; font-weight: 700; }
+        .btn-report { color: var(--danger); border-color: #fecaca; }
+        .btn-action.btn-disabled { opacity: 0.55; cursor: not-allowed; background: var(--bg-muted); color: var(--text-muted); border-color: var(--border-color); }
+
+        .report-dropdown-wrap { position: relative; display: inline-flex; }
+        .report-dropdown-menu { display: none; position: absolute; top: calc(100% + 6px); right: 0; min-width: 210px; background: #fff; border: 1px solid var(--border-color); border-radius: 10px; box-shadow: 0 10px 24px rgba(15, 23, 42, 0.14); padding: 6px; z-index: 120; flex-direction: column; gap: 4px; }
+        .report-dropdown-menu.open { display: flex; }
+        .report-dropdown-menu.align-left { left: 0; right: auto; }
+        .report-dropdown-item { width: 100%; display: flex; align-items: center; gap: 8px; padding: 8px 10px; border: none; background: transparent; border-radius: 6px; font-size: 13px; font-weight: 600; color: var(--danger); cursor: pointer; text-align: left; }
+        .report-dropdown-item:hover { background: #fef2f2; }
+
+        .feed-sentinel { height: 1px; width: 100%; margin: 5px 0; }
+        .feed-spinner { text-align: center; padding: 18px; color: var(--primary); font-weight: 600; font-size: 14px; }
+        .feed-end-banner { text-align: center; padding: 18px; color: var(--text-muted); font-size: 14px; background: #fff; border-radius: 10px; border: 1px dashed #cbd5e1; margin-top: 10px; }
+
+        .profile-container { display: grid; grid-template-columns: 280px 1fr; gap: 20px; }
+        @media (max-width: 800px) { .profile-container { grid-template-columns: 1fr; } }
+        .profile-sidebar { background: var(--bg-surface); padding: 20px; border-radius: 12px; border: 1px solid var(--border-color); }
+        .profile-avatar { width: 70px; height: 70px; border-radius: 50%; background: var(--primary); color: #fff; font-size: 26px; font-weight: 800; display: flex; align-items: center; justify-content: center; margin: 0 auto 10px; }
+        .profile-name { font-size: 16px; font-weight: 700; color: var(--text-primary); text-align: center; }
+        .profile-meta { font-size: 12px; color: var(--text-muted); margin-top: 4px; text-align: center; }
+        .profile-nav-list { list-style: none; display: flex; flex-direction: column; gap: 4px; margin-top: 15px; }
+        .profile-nav-item { padding: 10px 12px; border-radius: 8px; font-size: 14px; font-weight: 600; color: var(--text-secondary); cursor: pointer; }
+        .profile-nav-item.active { background: #eff6ff; color: var(--primary); }
+        .profile-main-content { background: var(--bg-surface); padding: 25px; border-radius: 12px; border: 1px solid var(--border-color); }
+        .profile-tab-pane { display: none; }
+        .profile-tab-pane.active { display: block; }
+        .profile-section-title { font-size: 16px; font-weight: 700; margin-bottom: 15px; }
+
+        .fab-btn { position: fixed; bottom: 28px; right: 28px; background: var(--primary); color: #fff; border: none; border-radius: 50px; padding: 14px 22px; font-size: 14px; font-weight: 700; box-shadow: 0 8px 20px rgba(37, 99, 235, 0.35); cursor: pointer; display: flex; align-items: center; gap: 8px; z-index: 999; }
+        @media (max-width: 520px) { .fab-btn { bottom: 18px; right: 18px; padding: 12px 18px; font-size: 13px; } }
+
+        .modal-overlay { display: none; position: fixed; inset: 0; background: rgba(15, 23, 42, 0.6); z-index: 2000; align-items: flex-start; justify-content: center; overflow-y: auto; padding: max(12px, env(safe-area-inset-top, 12px)) 12px max(24px, calc(env(safe-area-inset-bottom, 0px) + 24px)) 12px; }
+        .modal-overlay.active { display: flex; }
+        .modal-box { background: #fff; width: 100%; max-width: 540px; border-radius: 12px; margin: auto 0; max-height: calc(100vh - 54px); display: flex; flex-direction: column; overflow: hidden; box-shadow: 0 20px 45px rgba(15, 23, 42, 0.3); }
+        .modal-box > form { display: flex; flex-direction: column; flex: 1; min-height: 0; overflow: hidden; }
+        .modal-header { padding: 14px 18px; background: #f8fafc; border-bottom: 1px solid var(--border-color); display: flex; justify-content: space-between; align-items: center; flex-shrink: 0; }
+        .modal-title { font-size: 15px; font-weight: 700; color: var(--text-primary); }
+        .modal-close { background: none; border: none; font-size: 22px; color: var(--text-muted); cursor: pointer; }
+        .modal-body { padding: 16px 18px; overflow-y: auto; flex: 1; min-height: 0; }
+        .modal-footer { padding: 12px 18px; background: #f8fafc; border-top: 1px solid var(--border-color); display: flex; justify-content: flex-end; gap: 10px; flex-shrink: 0; }
+
+        .form-group { margin-bottom: 11px; }
+        label { display: block; font-size: 12px; font-weight: 700; color: #334155; margin-bottom: 4px; }
+        input, textarea, select { width: 100%; padding: 8px 10px; border: 1px solid #cbd5e1; border-radius: 8px; font-size: 13px; background: #fff; color: var(--text-primary); }
+        .btn-primary { padding: 9px 16px; background: var(--primary); color: #fff; border: none; border-radius: 8px; font-size: 13px; font-weight: 600; cursor: pointer; }
+        .btn-secondary { padding: 9px 16px; background: var(--bg-muted); color: var(--text-secondary); border: 1px solid #cbd5e1; border-radius: 8px; font-size: 13px; font-weight: 600; cursor: pointer; }
+
+        .coords-row { display: flex; gap: 8px; align-items: stretch; }
+        .coords-row input { flex: 1; min-width: 0; }
+        .btn-gps { padding: 0 12px; font-size: 12px; font-weight: 600; background: #eff6ff; color: var(--primary); border: 1px solid #bfdbfe; border-radius: 8px; cursor: pointer; white-space: nowrap; }
+        .alert { display: none; padding: 10px 12px; border-radius: 8px; margin-bottom: 12px; font-size: 13px; }
+        .alert.error { background: #fef2f2; color: #b91c1c; border: 1px solid #fecaca; }
+        .alert.success { background: #f0fdf4; color: #15803d; border: 1px solid #bbf7d0; }
+        .stock-pin-wrapper { background: none; border: none; }
+
+        .ratio-bar-wrapper { margin-bottom: 15px; background: var(--bg-muted); padding: 12px; border-radius: 8px; border: 1px solid var(--border-color); }
+        .ratio-bar-labels { display: flex; justify-content: space-between; font-size: 12px; font-weight: 700; margin-bottom: 6px; }
+        .ratio-bar-container { display: flex; height: 10px; border-radius: 5px; overflow: hidden; background: #cbd5e1; }
+        .ratio-bar-for { background: var(--success); }
+        .ratio-bar-against { background: var(--danger); }
+        .testimony-tabs { display: flex; gap: 6px; border-bottom: 2px solid var(--border-color); margin-bottom: 12px; }
+        .testimony-tab-btn { border: none; background: none; padding: 6px 12px; font-weight: 600; font-size: 12px; color: var(--text-muted); cursor: pointer; border-bottom: 3px solid transparent; margin-bottom: -2px; }
+        .testimony-tab-btn.active { color: var(--primary); border-bottom-color: var(--primary); }
+        .testimony-list-container { max-height: 200px; overflow-y: auto; margin-bottom: 14px; display: flex; flex-direction: column; gap: 8px; }
+        .testimony-card { padding: 10px; border-radius: 8px; background: #f8fafc; border: 1px solid var(--border-color); font-size: 12px; }
+        .testimony-header { display: flex; justify-content: space-between; align-items: center; margin-bottom: 4px; font-size: 11px; }
+        .badge-stance-for { background: #f0fdf4; color: #15803d; font-weight: 700; padding: 2px 6px; border-radius: 4px; font-size: 10px; }
+        .badge-stance-against { background: #fef2f2; color: #b91c1c; font-weight: 700; padding: 2px 6px; border-radius: 4px; font-size: 10px; }
+        .btn-testimony-report { background: none; border: none; color: #ea580c; font-size: 11px; font-weight: 600; cursor: pointer; }
+        .add-testimony-box { border-top: 1px solid var(--border-color); padding-top: 12px; }
+    </style>
+</head>
+<body>
+
+    <div class="sidebar-backdrop" id="sidebarBackdrop" onclick="UserApp.closeMobileMenu()"></div>
+
+    <aside class="app-sidebar" id="mainSidebar">
+        <div class="sidebar-brand">
+            <div class="sidebar-brand-title">PWDB Portal</div>
+            <div class="sidebar-brand-sub">Barangay San Miguel</div>
+        </div>
+        <nav class="sidebar-nav">
+            <button type="button" class="nav-tab-btn active" id="tabNavDashboard" onclick="UserApp.switchView('dashboard')">🗺️ Dashboard &amp; Map</button>
+            <button type="button" class="nav-tab-btn" id="tabNavFeed" onclick="UserApp.switchView('feed')">📰 Community Feed</button>
+            <button type="button" class="nav-tab-btn" id="tabNavProfile" onclick="UserApp.switchView('profile')">👤 User Profile</button>
+        </nav>
+        <div class="sidebar-footer">
+            <div class="sidebar-user-card">
+                <div class="sidebar-avatar"><?= strtoupper(substr($currentUser['fname'], 0, 1)) ?></div>
+                <div class="sidebar-user-info">
+                    <div class="sidebar-user-name"><?= htmlspecialchars($currentUser['fname'] . ' ' . $currentUser['lname']) ?></div>
+                    <div class="sidebar-user-handle">@<?= htmlspecialchars($currentUser['username']) ?></div>
+                </div>
+            </div>
+            <a href="logout.php?scope=user" class="logout-btn">Log Out</a>
+        </div>
+    </aside>
+
+    <div class="app-shell">
+        <header class="topbar">
+            <div class="topbar-left">
+                <button type="button" class="hamburger-btn" id="navHamburgerBtn" aria-label="Toggle navigation menu" onclick="UserApp.toggleMobileMenu()">☰</button>
+                <span class="topbar-title" id="topbarPageTitle">Dashboard &amp; Map</span>
+            </div>
+            <div class="topbar-right">
+                <div class="notif-wrap" id="userNotifWrap">
+                    <button type="button" class="notif-bell-btn" aria-label="Notifications" onclick="UserApp.toggleNotifDropdown(event)">
+                        🔔<span class="notif-badge" id="userNotifBadge">0</span>
+                    </button>
+                    <div class="notif-dropdown" id="userNotifDropdown">
+                        <div class="notif-header">
+                            <span>Inbox Notifications</span>
+                            <button type="button" class="notif-mark-btn" onclick="UserApp.markAllNotifsRead()">Mark all read</button>
+                        </div>
+                        <div class="notif-list" id="userNotifList"><div style="padding:16px; text-align:center; color:#64748b; font-size:12px;">Loading...</div></div>
+                    </div>
+                </div>
+                <span class="topbar-badge">Citizen: <?= htmlspecialchars($currentUser['fname'] . ' ' . $currentUser['lname']) ?></span>
+            </div>
+        </header>
+
+        <main class="main-container">
+            <section id="viewDashboard" class="view-section active">
+                <div class="dashboard-container">
+                    <div class="map-card">
+                        <div class="map-header">
+                            <span>San Miguel Infrastructure Map</span>
+                            <small style="color: var(--text-muted); font-weight:500;">Pins are restricted within the dashed Barangay San Miguel boundary. Click a pin to jump to its post.</small>
+                        </div>
+                        <div id="dashboardMap"></div>
+
+                        <div class="map-organizer-wrapper" id="dashboardOrganizer">
+                            <div class="map-organizer-header">
+                                <span class="map-organizer-title">🧭 Map &amp; Feed Organizer</span>
+                                <button type="button" class="btn-reset-organizer" onclick="UserApp.resetFeedFilters()">↺ All Posts / Reset</button>
+                            </div>
+                            <div class="feed-tabs-bar">
+                                <div class="organizer-row" id="orgVerificationRow">
+                                    <span class="organizer-label">Verification:</span>
+                                    <button type="button" class="feed-tab-btn active" data-org-verif="all" onclick="UserApp.setOrganizerFilter('verification', 'all')">All Posts <span class="feed-tab-count" id="orgCntVerifAll">0</span></button>
+                                    <button type="button" class="feed-tab-btn" data-org-verif="verified" onclick="UserApp.setOrganizerFilter('verification', 'verified')">Verified <span class="feed-tab-count" id="orgCntVerified">0</span></button>
+                                    <button type="button" class="feed-tab-btn" data-org-verif="unverified" onclick="UserApp.setOrganizerFilter('verification', 'unverified')">Unverified <span class="feed-tab-count" id="orgCntUnverified">0</span></button>
+                                </div>
+                                <div class="organizer-row" id="orgStatusRow">
+                                    <span class="organizer-label">Status:</span>
+                                    <button type="button" class="feed-tab-btn active" data-org-status="all" onclick="UserApp.setOrganizerFilter('status', 'all')">All Statuses <span class="feed-tab-count" id="orgCntStatusAll">0</span></button>
+                                    <button type="button" class="feed-tab-btn" data-org-status="unaddressed" onclick="UserApp.setOrganizerFilter('status', 'unaddressed')">Unaddressed <span class="feed-tab-count" id="orgCntUnaddressed">0</span></button>
+                                    <button type="button" class="feed-tab-btn" data-org-status="acknowledged" onclick="UserApp.setOrganizerFilter('status', 'acknowledged')">Acknowledged <span class="feed-tab-count" id="orgCntAcknowledged">0</span></button>
+                                    <button type="button" class="feed-tab-btn" data-org-status="on-going" onclick="UserApp.setOrganizerFilter('status', 'on-going')">On-going <span class="feed-tab-count" id="orgCntOngoing">0</span></button>
+                                    <button type="button" class="feed-tab-btn" data-org-status="halted" onclick="UserApp.setOrganizerFilter('status', 'halted')">Halted <span class="feed-tab-count" id="orgCntHalted">0</span></button>
+                                    <button type="button" class="feed-tab-btn tab-completed" data-org-status="resolved" onclick="UserApp.setOrganizerFilter('status', 'resolved')">✓ Resolved <span class="feed-tab-count" id="orgCntResolved">0</span></button>
+                                </div>
+                                <div class="organizer-row" id="orgTimeframeRow">
+                                    <span class="organizer-label">Date:</span>
+                                    <button type="button" class="feed-tab-btn active" data-org-time="all" onclick="UserApp.setOrganizerFilter('timeframe', 'all')">All Time <span class="feed-tab-count" id="orgCntTimeAll">0</span></button>
+                                    <button type="button" class="feed-tab-btn" data-org-time="today" onclick="UserApp.setOrganizerFilter('timeframe', 'today')">This Day <span class="feed-tab-count" id="orgCntToday">0</span></button>
+                                    <button type="button" class="feed-tab-btn" data-org-time="week" onclick="UserApp.setOrganizerFilter('timeframe', 'week')">Last 7 Days <span class="feed-tab-count" id="orgCntWeek">0</span></button>
+                                    <button type="button" class="feed-tab-btn" data-org-time="month" onclick="UserApp.setOrganizerFilter('timeframe', 'month')">Last 30 Days <span class="feed-tab-count" id="orgCntMonth">0</span></button>
+                                    <button type="button" class="feed-tab-btn" data-org-time="year" onclick="UserApp.setOrganizerFilter('timeframe', 'year')">This Year <span class="feed-tab-count" id="orgCntYear">0</span></button>
+                                </div>
+                                <div class="organizer-row" id="orgTypeRow">
+                                    <span class="organizer-label">Post Types:</span>
+                                    <button type="button" class="feed-tab-btn active" data-org-type="all" onclick="UserApp.setOrganizerFilter('type_id', 'all')">All Types <span class="feed-tab-count" id="orgCntTypeAll">0</span></button>
+                                    <?php foreach ($postTypes as $pt): ?>
+                                        <button type="button" class="feed-tab-btn" data-org-type="<?= htmlspecialchars($pt['type_id']) ?>" onclick="UserApp.setOrganizerFilter('type_id', '<?= htmlspecialchars($pt['type_id']) ?>')">
+                                            <span class="type-dot" style="background: <?= htmlspecialchars($pt['pin_color']) ?>;"></span>
+                                            <?= htmlspecialchars($pt['type_name']) ?>
+                                            <span class="feed-tab-count" id="orgCntType_<?= htmlspecialchars($pt['type_id']) ?>">0</span>
+                                        </button>
+                                    <?php endforeach; ?>
+                                </div>
+                            </div>
+                        </div>
+                    </div>
+
+                    <div>
+                        <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:12px; flex-wrap:wrap; gap:10px;">
+                            <h3 style="font-size: 16px; font-weight: 700; margin:0;">Recent Posts &amp; Hazards</h3>
+                            <div class="collapsible-search-wrap" id="dashSearchWrap">
+                                <button type="button" class="search-trigger-btn" id="dashSearchTrigger" onclick="UserApp.openSearch('dash')">🔍 Search by Title</button>
+                                <div class="search-expand-box" id="dashSearchBox">
+                                    <input type="text" class="search-expand-input" id="dashSearchInput" placeholder="Search posts by title..." onkeydown="UserApp.handleSearchKey(event, 'dash')">
+                                    <button type="button" class="search-expand-submit" onclick="UserApp.executeSearch('dash')">Search</button>
+                                    <button type="button" class="search-expand-close" onclick="UserApp.closeSearch('dash')">&times;</button>
+                                </div>
+                            </div>
+                        </div>
+                        <div id="dashboardFeedContainer" class="feed-container"></div>
+                        <div id="dashFeedSentinel" class="feed-sentinel"></div>
+                        <div id="dashFeedSpinner" class="feed-spinner" style="display:none;">Loading more posts...</div>
+                        <div id="dashFeedEndOfFeed" class="feed-end-banner" style="display:none;">🎉 End of feed — No more posts to display.</div>
+                    </div>
+                </div>
+            </section>
+
+            <section id="viewFeed" class="view-section">
+                <div class="filter-card">
+                    <div class="collapsible-search-wrap" id="feedSearchWrap">
+                        <button type="button" class="search-trigger-btn" id="feedSearchTrigger" onclick="UserApp.openSearch('feed')">🔍 Search by Title</button>
+                        <div class="search-expand-box" id="feedSearchBox">
+                            <input type="text" class="search-expand-input" id="feedSearchInput" placeholder="Search posts by title..." onkeydown="UserApp.handleSearchKey(event, 'feed')">
+                            <button type="button" class="search-expand-submit" onclick="UserApp.executeSearch('feed')">Search</button>
+                            <button type="button" class="search-expand-close" onclick="UserApp.closeSearch('feed')">&times;</button>
+                        </div>
+                    </div>
+                    <div class="filter-group">
+                        <label>Type:</label>
+                        <select id="filterType" class="filter-select" onchange="UserApp.handleFilterChange()">
+                            <option value="all">All Types</option>
+                            <?php foreach ($postTypes as $pt): ?>
+                                <option value="<?= htmlspecialchars($pt['type_id']) ?>"><?= htmlspecialchars($pt['type_name']) ?></option>
+                            <?php endforeach; ?>
+                        </select>
+                    </div>
+                    <div class="filter-group">
+                        <label>Status:</label>
+                        <select id="filterStatus" class="filter-select" onchange="UserApp.handleFilterChange()">
+                            <option value="all">All Statuses</option>
+                            <option value="unaddressed">Unaddressed</option><option value="acknowledged">Acknowledged</option>
+                            <option value="on-going">On-going</option><option value="halted">Halted</option><option value="resolved">Resolved</option>
+                        </select>
+                    </div>
+                    <div class="filter-group">
+                        <label>Timeframe:</label>
+                        <select id="filterTime" class="filter-select" onchange="UserApp.handleFilterChange()">
+                            <option value="all">All Time</option><option value="today">This Day</option>
+                            <option value="week">Last 7 Days</option><option value="month">Last 30 Days</option><option value="year">This Year</option>
+                        </select>
+                    </div>
+                    <div class="filter-group">
+                        <label>Verification:</label>
+                        <select id="filterVerification" class="filter-select" onchange="UserApp.handleFilterChange()">
+                            <option value="all">All</option><option value="verified">Verified</option><option value="unverified">Unverified</option>
+                        </select>
+                    </div>
+                    <div class="filter-group">
+                        <button type="button" class="btn-secondary" style="padding: 7px 14px; font-size: 13px;" onclick="UserApp.resetFeedFilters()">Reset</button>
+                    </div>
+                </div>
+                <div id="fullFeedContainer" class="feed-container" style="margin-top: 15px;"></div>
+                <div id="fullFeedSentinel" class="feed-sentinel"></div>
+                <div id="fullFeedSpinner" class="feed-spinner" style="display:none;">Loading more posts...</div>
+                <div id="fullFeedEndOfFeed" class="feed-end-banner" style="display:none;">🎉 End of feed — No more posts to display.</div>
+            </section>
+
+            <section id="viewProfile" class="view-section">
+                <div class="profile-container">
+                    <aside class="profile-sidebar">
+                        <div class="profile-avatar"><?= strtoupper(substr($currentUser['fname'], 0, 1)) ?></div>
+                        <div class="profile-name"><?= htmlspecialchars($currentUser['fname'] . ' ' . $currentUser['lname']) ?></div>
+                        <div class="profile-meta">@<?= htmlspecialchars($currentUser['username']) ?></div>
+                        <div class="profile-meta"><?= htmlspecialchars($currentUser['address']) ?></div>
+                        <ul class="profile-nav-list">
+                            <li class="profile-nav-item active" onclick="UserApp.switchProfileTab('myPosts', event)">My Posts</li>
+                            <li class="profile-nav-item" onclick="UserApp.switchProfileTab('myVotes', event)">Liked &amp; Disliked Posts</li>
+                            <li class="profile-nav-item" onclick="UserApp.switchProfileTab('myTestimonies', event)">My Testimonies</li>
+                            <li class="profile-nav-item" onclick="UserApp.switchProfileTab('myReports', event)">My Reports</li>
+                            <li class="profile-nav-item" onclick="UserApp.switchProfileTab('inbox', event)">Inbox</li>
+                            <li class="profile-nav-item" onclick="UserApp.switchProfileTab('accountSecurity', event)">Security &amp; Requests</li>
+                        </ul>
+                    </aside>
+
+                    <div class="profile-main-content">
+                        <div id="paneMyPosts" class="profile-tab-pane active"><h4 class="profile-section-title">My Submitted Posts</h4><div id="myPostsList" class="feed-container">Loading your posts...</div></div>
+                        <div id="paneMyVotes" class="profile-tab-pane">
+                            <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:15px; flex-wrap:wrap; gap:10px;">
+                                <h4 class="profile-section-title" style="margin-bottom:0;">Liked &amp; Disliked Posts</h4>
+                                <select id="filterVoteStance" class="filter-select" onchange="UserApp.filterMyVotes()"><option value="all">All Voted Posts</option><option value="1">👍 Upvoted Only</option><option value="-1">👎 Downvoted Only</option></select>
+                            </div>
+                            <div id="myVotesList" class="feed-container">Loading voted posts...</div>
+                        </div>
+                        <div id="paneMyTestimonies" class="profile-tab-pane">
+                            <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:15px; flex-wrap:wrap; gap:10px;">
+                                <h4 class="profile-section-title" style="margin-bottom:0;">My Testimonies</h4>
+                                <select id="filterMyTestimoniesStance" class="filter-select" onchange="UserApp.filterMyTestimonies()"><option value="all">All Stances</option><option value="for">👍 For Only</option><option value="against">👎 Against Only</option></select>
+                            </div>
+                            <div id="myTestimoniesList" class="feed-container">Loading your testimonies...</div>
+                        </div>
+                        <div id="paneMyReports" class="profile-tab-pane"><h4 class="profile-section-title">My Reports History</h4><div id="myReportsList">Loading your reports...</div></div>
+                        <div id="paneInbox" class="profile-tab-pane">
+                            <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:15px;">
+                                <h4 class="profile-section-title" style="margin-bottom:0;">Inbox Notifications</h4>
+                                <button type="button" class="btn-secondary" onclick="UserApp.markAllNotifsRead()">Mark all read</button>
+                            </div>
+                            <div id="inboxList">Loading...</div>
+                        </div>
+                        <div id="paneAccountSecurity" class="profile-tab-pane">
+                            <h4 class="profile-section-title">Account Change &amp; Deactivation Requests</h4>
+                            <form id="formAccountRequest" onsubmit="UserApp.handleAccountUpdateRequest(event)" style="margin-bottom: 30px;">
+                                <div class="alert" id="updateRequestAlert"></div>
+                                <div class="form-group"><label>New Username (optional)</label><input type="text" name="requested_username"></div>
+                                <div class="form-group"><label>New Password</label><input type="password" name="new_password"></div>
+                                <div class="form-group"><label>Reason *</label><textarea name="update_reason" rows="2" required></textarea></div>
+                                <button type="submit" class="btn-primary">Submit Change Request</button>
+                            </form>
+                            <hr style="border: none; border-top: 1px solid var(--border-color); margin: 25px 0;">
+                            <form id="formDeactivateRequest" onsubmit="UserApp.handleDeactivationRequest(event)">
+                                <div class="alert" id="deactivateAlert"></div>
+                                <h5 style="color: var(--danger); margin-bottom: 8px; font-size:14px;">Request Account Deactivation (Re-authentication Required)</h5>
+                                <div class="form-group"><label>Reason *</label><textarea name="deactivation_reason" rows="2" required placeholder="Why are you requesting account deactivation?"></textarea></div>
+                                <div class="form-group"><label>Confirm Current Password (Re-authentication) *</label><input type="password" name="current_password" required placeholder="Enter your current password to confirm"></div>
+                                <button type="submit" class="btn-action btn-report" style="padding: 10px 18px;">Submit Deactivation Request</button>
+                            </form>
+                        </div>
+                    </div>
+                </div>
+            </section>
+        </main>
+    </div>
+
+    <div class="notif-toast" id="userNotifToast"></div>
+
+    <button type="button" class="fab-btn" onclick="UserApp.openCreatePostModal()">+ Create Post</button>
+
+    <!-- CREATE POST MODAL -->
+    <div class="modal-overlay" id="createPostModal">
+        <div class="modal-box">
+            <div class="modal-header"><h3 class="modal-title">Create Issue / Hazard Report</h3><button type="button" class="modal-close" onclick="UserApp.closeModal('createPostModal')">&times;</button></div>
+            <form onsubmit="UserApp.handleCreatePost(event)">
+                <div class="modal-body">
+                    <div class="alert" id="createPostAlert"></div>
+                    <div class="form-group"><label>Title *</label><input type="text" name="title" required placeholder="e.g. Broken Water Main on 5th Ave"></div>
+                    <div class="form-group">
+                        <label>Issue Type *</label>
+                        <select name="type_id" required><option value="">-- Select Post Type --</option><?php foreach ($postTypes as $pt): ?><option value="<?= htmlspecialchars($pt['type_id']) ?>"><?= htmlspecialchars($pt['type_name']) ?></option><?php endforeach; ?></select>
+                    </div>
+                    <div class="form-group"><label>Description *</label><textarea name="description" rows="2" required placeholder="Describe the problem, severity, hazards..."></textarea></div>
+                    <div class="form-group">
+                        <label>Attached Evidence / Media *</label>
+                        <div class="media-toggle-group">
+                            <button type="button" class="media-toggle-btn active" id="createMediaBtnUpload" onclick="UserApp.switchMediaOption('create', 'upload')">📁 Upload File (&le; 15 MB)</button>
+                            <button type="button" class="media-toggle-btn" id="createMediaBtnGdrive" onclick="UserApp.switchMediaOption('create', 'gdrive')">🔗 Google Drive Link (&gt; 15 MB)</button>
+                        </div>
+                        <input type="hidden" name="media_option" id="createMediaOption" value="upload">
+                        <div id="createMediaUploadWrap">
+                            <input type="file" name="media_file" id="createMediaFileInput" accept="image/jpeg,image/png,image/gif,image/webp,video/mp4,video/webm,video/quicktime,application/pdf" required onchange="UserApp.handleMediaFileSelect(this, 'create')">
+                            <small class="media-hint" id="createMediaHint">Max 15 MB direct to DB. Allowed: JPG, PNG, GIF, WEBP, MP4, WEBM, MOV, PDF.</small>
+                        </div>
+                        <div id="createMediaGdriveWrap" style="display:none;"><input type="url" name="gdrive_link" id="createGdriveInput" placeholder="https://drive.google.com/..."></div>
+                    </div>
+                    <div class="form-group"><label>Stakeholders (optional)</label><input type="text" name="stakeholders" placeholder="e.g. Local Barangay, Water District"></div>
+                    <div class="form-group">
+                        <label>Pin Location Inside Barangay San Miguel *</label>
+                        <div id="pickerMap"></div>
+                        <small class="media-hint" style="margin-bottom:6px;">Markers are restricted to locations inside the dashed Barangay San Miguel boundary.</small>
+                        <div class="coords-row">
+                            <input type="number" step="any" name="latitude" id="inputLat" placeholder="Latitude" required oninput="UserApp.syncInputsToPickerMap()">
+                            <input type="number" step="any" name="longitude" id="inputLng" placeholder="Longitude" required oninput="UserApp.syncInputsToPickerMap()">
+                            <button type="button" class="btn-gps" onclick="UserApp.fetchGPS()">📍 GPS</button>
+                        </div>
+                    </div>
+                </div>
+                <div class="modal-footer">
+                    <button type="button" class="btn-secondary" onclick="UserApp.closeModal('createPostModal')">Cancel</button>
+                    <button type="submit" class="btn-primary" id="btnSubmitCreatePost">Submit for Review</button>
+                </div>
+            </form>
+        </div>
+    </div>
+
+    <!-- EDIT POST MODAL -->
+    <div class="modal-overlay" id="editPostModal">
+        <div class="modal-box">
+            <div class="modal-header"><h3 class="modal-title">Edit Your Post</h3><button type="button" class="modal-close" onclick="UserApp.closeModal('editPostModal')">&times;</button></div>
+            <form onsubmit="UserApp.handleEditPostSubmit(event)">
+                <input type="hidden" name="post_id" id="editPostId"><input type="hidden" name="post_origin_table" id="editPostOrigin">
+                <div class="modal-body">
+                    <div class="alert" id="editPostAlert"></div>
+                    <div class="form-group"><label>Title *</label><input type="text" name="title" id="editTitle" required></div>
+                    <div class="form-group">
+                        <label>Issue Type *</label>
+                        <select name="type_id" id="editTypeId" required><option value="">-- Select Post Type --</option><?php foreach ($postTypes as $pt): ?><option value="<?= htmlspecialchars($pt['type_id']) ?>"><?= htmlspecialchars($pt['type_name']) ?></option><?php endforeach; ?></select>
+                    </div>
+                    <div class="form-group"><label>Description *</label><textarea name="description" id="editDescription" rows="2" required></textarea></div>
+                    <div class="form-group">
+                        <label>Attached Evidence / Media *</label>
+                        <div class="media-toggle-group">
+                            <button type="button" class="media-toggle-btn active" id="editMediaBtnUpload" onclick="UserApp.switchMediaOption('edit', 'upload', UserApp.editHasExistingUpload)">📁 Upload File (&le; 15 MB)</button>
+                            <button type="button" class="media-toggle-btn" id="editMediaBtnGdrive" onclick="UserApp.switchMediaOption('edit', 'gdrive', UserApp.editHasExistingUpload)">🔗 Google Drive Link (&gt; 15 MB)</button>
+                        </div>
+                        <input type="hidden" name="media_option" id="editMediaOption" value="upload">
+                        <div id="editMediaUploadWrap">
+                            <input type="file" name="media_file" id="editMediaFileInput" accept="image/jpeg,image/png,image/gif,image/webp,video/mp4,video/webm,video/quicktime,application/pdf" onchange="UserApp.handleMediaFileSelect(this, 'edit')">
+                            <small class="media-hint" id="editMediaHint">Max 15 MB direct to DB.</small>
+                        </div>
+                        <div id="editMediaGdriveWrap" style="display:none;"><input type="url" name="gdrive_link" id="editGdriveInput" placeholder="https://drive.google.com/..."></div>
+                    </div>
+                    <div class="form-group"><label>Stakeholders (optional)</label><input type="text" name="stakeholders" id="editStakeholders"></div>
+                    <div class="form-group">
+                        <label>Pin Location Inside Barangay San Miguel *</label>
+                        <div id="editPickerMap"></div>
+                        <div class="coords-row">
+                            <input type="number" step="any" name="latitude" id="editInputLat" placeholder="Latitude" required oninput="UserApp.syncEditInputsToPickerMap()">
+                            <input type="number" step="any" name="longitude" id="editInputLng" placeholder="Longitude" required oninput="UserApp.syncEditInputsToPickerMap()">
+                            <button type="button" class="btn-gps" onclick="UserApp.fetchEditGPS()">📍 GPS</button>
+                        </div>
+                    </div>
+                </div>
+                <div class="modal-footer">
+                    <button type="button" class="btn-secondary" onclick="UserApp.closeModal('editPostModal')">Cancel</button>
+                    <button type="submit" class="btn-primary" id="btnSubmitEditPost">Save Changes</button>
+                </div>
+            </form>
+        </div>
+    </div>
+
+    <!-- TESTIFY MODAL -->
+    <div class="modal-overlay" id="testifyModal">
+        <div class="modal-box">
+            <div class="modal-header"><h3 class="modal-title">Community Testimonies</h3><button type="button" class="modal-close" onclick="UserApp.closeModal('testifyModal')">&times;</button></div>
+            <div class="modal-body">
+                <div class="ratio-bar-wrapper">
+                    <div class="ratio-bar-labels"><span style="color:var(--success);" id="labelForRatio">For: 0 (0%)</span><span style="color:var(--danger);" id="labelAgainstRatio">Against: 0 (0%)</span></div>
+                    <div class="ratio-bar-container"><div class="ratio-bar-for" id="barForRatio" style="width: 50%;"></div><div class="ratio-bar-against" id="barAgainstRatio" style="width: 50%;"></div></div>
+                </div>
+                <div class="testimony-tabs">
+                    <button type="button" class="testimony-tab-btn active" id="tabTestimoniesFor" onclick="UserApp.switchTestimonyTab('for')">👍 For (<span id="countTabFor">0</span>)</button>
+                    <button type="button" class="testimony-tab-btn" id="tabTestimoniesAgainst" onclick="UserApp.switchTestimonyTab('against')">👎 Against (<span id="countTabAgainst">0</span>)</button>
+                </div>
+                <div class="testimony-list-container" id="testimoniesFeedList"><div style="text-align:center; color:#64748b;">Loading testimonies...</div></div>
+                <div class="add-testimony-box">
+                    <h5 style="margin-bottom: 8px; font-size: 13px; font-weight: 700;">Submit Your Testimony</h5>
+                    <form onsubmit="UserApp.handleTestifySubmit(event)">
+                        <input type="hidden" name="post_id" id="testifyPostId"><input type="hidden" name="post_origin_table" id="testifyPostOrigin">
+                        <div class="form-group"><label>Your Stance *</label><select name="stance" required><option value="for">For</option><option value="against">Against</option></select></div>
+                        <div class="form-group"><label>Your Statement *</label><textarea name="statement" rows="2" required></textarea></div>
+                        <button type="submit" class="btn-primary" style="width: 100%;">Post Testimony</button>
+                    </form>
+                </div>
+            </div>
+            <div class="modal-footer"><button type="button" class="btn-secondary" onclick="UserApp.closeModal('testifyModal')">Close</button></div>
+        </div>
+    </div>
+
+    <!-- REPORT MODAL -->
+    <div class="modal-overlay" id="reportModal">
+        <div class="modal-box">
+            <div class="modal-header"><h3 class="modal-title" id="reportModalTitle">Report Content</h3><button type="button" class="modal-close" onclick="UserApp.closeModal('reportModal')">&times;</button></div>
+            <form onsubmit="UserApp.handleReportSubmit(event)">
+                <input type="hidden" id="reportType" value="post"><input type="hidden" id="reportTargetId"><input type="hidden" id="reportPostOrigin">
+                <div class="modal-body">
+                    <div class="form-group"><label id="reportReasonLabel">Reason for Report *</label><textarea name="reason" rows="3" required placeholder="Describe why this should be reviewed by a manager..."></textarea></div>
+                </div>
+                <div class="modal-footer">
+                    <button type="button" class="btn-secondary" onclick="UserApp.closeModal('reportModal')">Cancel</button>
+                    <button type="submit" class="btn-action btn-report">Submit Report</button>
+                </div>
+            </form>
+        </div>
+    </div>
+
+    <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js" integrity="sha256-20nQCchB9co0qIjJZRGuk2/Z9VM+kNiyxNV1lvTlZBo=" crossorigin=""></script>
+    <script src="https://unpkg.com/leaflet.markercluster@1.5.3/dist/leaflet.markercluster.js"></script>
+
+    <script>
+    class UserPortal {
+        constructor() {
+            this.dashboardMap = null; this.clusterGroup = null; this.mapMarkers = {};
+            this.pickerMap = null; this.pickerMarker = null;
+            this.editPickerMap = null; this.editPickerMarker = null;
+            this.sanMiguelBoundary = [
+                [8.4055, 124.8210], [8.4055, 124.8495], [8.3960, 124.8535],
+                [8.3740, 124.8500], [8.3715, 124.8350], [8.3745, 124.8195], [8.3920, 124.8175]
+            ];
+            this.postsData = []; this.seenPostKeys = new Set(); this.lastCursor = null;
+            this.hasMore = true; this.isLoading = false; this.activeSearchQuery = '';
+            this.organizerFilters = { verification: 'all', status: 'all', timeframe: 'all', type_id: 'all' };
+            this.scrollObservers = []; this.cachedVotedPosts = []; this.cachedMyTestimonies = [];
+            this.currentTestimonies = []; this.activeTestimonyStance = 'for';
+            this.heartbeatTimer = null; this.hasPendingActivity = false; this.isRedirecting = false;
+            this.votingLocks = new Set(); this.lastUnreadCount = null;
+            this.maxUploadBytes = 15 * 1024 * 1024; this.editHasExistingUpload = false; this.editExistingFileLabel = '';
+            this.currentUserId = <?= (int)$currentUser['user_id'] ?>;
+            this.coords = [8.388474, 124.835195];
+            this.api = 'user_handler.php';
+        }
+
+        isPointInSanMiguel(lat, lng) {
+            const poly = this.sanMiguelBoundary;
+            let inside = false;
+            for (let i = 0, j = poly.length - 1; i < poly.length; j = i++) {
+                const yi = poly[i][0], xi = poly[i][1], yj = poly[j][0], xj = poly[j][1];
+                if (((yi > lat) !== (yj > lat)) && (lng < (xj - xi) * (lat - yi) / ((yj - yi) || 1e-12) + xi)) inside = !inside;
+            }
+            return inside;
+        }
+
+        drawSanMiguelBoundary(mapInstance) {
+            if (!mapInstance) return null;
+            return L.polygon(this.sanMiguelBoundary, { color: '#2563eb', weight: 2, dashArray: '6, 6', fillColor: '#3b82f6', fillOpacity: 0.06, interactive: false }).addTo(mapInstance);
+        }
+
+        init() {
+            this.initDashboardMap();
+            this.loadFeedCounts();
+            this.loadMapPins();
+            this.initInfiniteScroll();
+            this.loadNextFeedChunk();
+            this.loadNotifications();
+            this.initActivityTracking();
+            this.initHeartbeat();
+            this.bindMobileMenuAutoClose();
+            this.bindTelemetry();
+        }
+
+        initActivityTracking() {
+            const markActive = () => { this.hasPendingActivity = true; };
+            ['mousemove', 'mousedown', 'keydown', 'touchstart', 'scroll', 'click'].forEach(evt => document.addEventListener(evt, markActive, { passive: true }));
+        }
+
+        initHeartbeat() {
+            const checkSession = async () => {
+                if (this.isRedirecting) return;
+                const isActive = this.hasPendingActivity;
+                this.hasPendingActivity = false;
+                try {
+                    const query = isActive ? 'action=ping_session&active=1' : 'action=ping_session';
+                    const res = await fetch(`${this.api}?${query}`);
+                    if (this.handleUnauthorized(res)) { if (this.heartbeatTimer) clearInterval(this.heartbeatTimer); return; }
+                    this.loadNotifications();
+                } catch (e) {}
+            };
+            this.heartbeatTimer = setInterval(checkSession, 12000);
+            document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') fetch(`${this.api}?action=ping_session`).then(res => this.handleUnauthorized(res)).catch(() => {}); });
+            window.addEventListener('focus', () => fetch(`${this.api}?action=ping_session`).then(res => this.handleUnauthorized(res)).catch(() => {}));
+        }
+
+        toggleNotifDropdown(e) {
+            e.stopPropagation();
+            const dd = document.getElementById('userNotifDropdown');
+            const isOpen = dd?.classList.toggle('open');
+            if (isOpen) this.loadNotifications();
+        }
+
+        async loadNotifications() {
+            try {
+                const res = await fetch(`${this.api}?action=get_inbox`);
+                if (this.handleUnauthorized(res)) return;
+                const d = await res.json();
+                if (d.status !== 'success') return;
+
+                const unread = parseInt(d.unread_count, 10) || 0;
+                const badge = document.getElementById('userNotifBadge');
+                if (badge) {
+                    badge.textContent = unread > 99 ? '99+' : unread;
+                    badge.classList.toggle('visible', unread > 0);
+                }
+
+                if (this.lastUnreadCount !== null && unread > this.lastUnreadCount && d.notifications?.length) {
+                    const newest = d.notifications[0];
+                    this.showToast(`🔔 ${newest.title}`);
+                }
+                this.lastUnreadCount = unread;
+
+                const list = document.getElementById('userNotifList');
+                if (list) {
+                    list.innerHTML = d.notifications?.length ? d.notifications.map(n => `
+                        <div class="notif-item ${parseInt(n.is_read, 10) === 0 ? 'unread' : ''}">
+                            <div class="notif-item-title">${this.escape(n.title)}</div>
+                            <div class="notif-item-msg">${this.escape(n.message)}</div>
+                            <div class="notif-item-time">${this.escape(n.created_at)}</div>
+                        </div>
+                    `).join('') : '<div style="padding:18px; text-align:center; color:#64748b; font-size:12px;">No notifications yet.</div>';
+                }
+            } catch (e) {}
+        }
+
+        async markAllNotifsRead() {
+            const d = await this.request('mark_notifications_read', 'POST');
+            if (d.status === 'success') {
+                this.lastUnreadCount = 0;
+                this.loadNotifications();
+                if (document.getElementById('paneInbox')?.classList.contains('active')) {
+                    this.loadProfileSectionData('inbox');
+                }
+            }
+        }
+
+        showToast(msg) {
+            const t = document.getElementById('userNotifToast');
+            if (!t) return;
+            t.textContent = msg;
+            t.classList.add('show');
+            setTimeout(() => t.classList.remove('show'), 4500);
+        }
+
+        toggleMobileMenu() {
+            const isOpen = document.getElementById('mainSidebar')?.classList.toggle('open');
+            document.getElementById('sidebarBackdrop')?.classList.toggle('open', isOpen);
+        }
+
+        closeMobileMenu() {
+            document.getElementById('mainSidebar')?.classList.remove('open');
+            document.getElementById('sidebarBackdrop')?.classList.remove('open');
+        }
+
+        toggleReportMenu(e, btnEl) {
+            e.stopPropagation();
+            const menu = btnEl.closest('.report-dropdown-wrap')?.querySelector('.report-dropdown-menu');
+            if (!menu) return;
+            const wasOpen = menu.classList.contains('open');
+            this.closeAllReportMenus();
+            if (!wasOpen) {
+                menu.classList.add('open');
+                btnEl.setAttribute('aria-expanded', 'true');
+                if (btnEl.getBoundingClientRect().right < 225) menu.classList.add('align-left');
+                else menu.classList.remove('align-left');
+            }
+        }
+
+        closeAllReportMenus() {
+            document.querySelectorAll('.report-dropdown-menu.open').forEach(menu => {
+                menu.classList.remove('open');
+                menu.closest('.report-dropdown-wrap')?.querySelector('.btn-report-toggle')?.setAttribute('aria-expanded', 'false');
+            });
+        }
+
+        bindMobileMenuAutoClose() {
+            document.addEventListener('click', (e) => {
+                if (!e.target.closest('.report-dropdown-wrap')) this.closeAllReportMenus();
+                if (!e.target.closest('#userNotifWrap')) document.getElementById('userNotifDropdown')?.classList.remove('open');
+            });
+            document.addEventListener('keydown', (e) => { if (e.key === 'Escape') { this.closeMobileMenu(); this.closeAllReportMenus(); } });
+        }
+
+        handleUnauthorized(res) {
+            if (res.status === 401) {
+                if (this.isRedirecting) return true;
+                this.isRedirecting = true;
+                if (this.heartbeatTimer) clearInterval(this.heartbeatTimer);
+                res.clone().json().then(data => {
+                    const isIdle = (data?.reason === 'idle_timeout');
+                    alert(isIdle ? 'Your session expired due to 30 minutes of inactivity. Redirecting to sign in.' : 'Session expired. Redirecting to sign in.');
+                    window.location.href = isIdle ? 'index.php?expired=1' : 'index.php';
+                }).catch(() => { window.location.href = 'index.php'; });
+                return true;
+            }
+            return false;
+        }
+
+        formatBytes(bytes) {
+            if (!bytes || isNaN(bytes)) return '0 B';
+            if (bytes < 1024) return `${bytes} B`;
+            if (bytes < 1048576) return `${(bytes / 1024).toFixed(1)} KB`;
+            return `${(bytes / 1048576).toFixed(2)} MB`;
+        }
+
+        switchMediaOption(prefix, option, hasExisting = false) {
+            const isUpload = (option === 'upload');
+            document.getElementById(`${prefix}MediaOption`).value = option;
+            document.getElementById(`${prefix}MediaBtnUpload`).classList.toggle('active', isUpload);
+            document.getElementById(`${prefix}MediaBtnGdrive`).classList.toggle('active', !isUpload);
+            document.getElementById(`${prefix}MediaUploadWrap`).style.display = isUpload ? 'block' : 'none';
+            document.getElementById(`${prefix}MediaGdriveWrap`).style.display = isUpload ? 'none' : 'block';
+            document.getElementById(`${prefix}MediaFileInput`).required = isUpload && !hasExisting;
+            document.getElementById(`${prefix}GdriveInput`).required = !isUpload;
+        }
+
+        handleMediaFileSelect(inputEl, prefix) {
+            const hint = document.getElementById(`${prefix}MediaHint`), file = inputEl?.files?.[0];
+            if (!file) { if (hint) { hint.classList.remove('error-hint'); hint.textContent = 'Max 15 MB direct to DB.'; } return; }
+            if (file.size > this.maxUploadBytes) {
+                inputEl.value = '';
+                if (hint) { hint.classList.add('error-hint'); hint.textContent = 'File exceeds 15 MB limit. Use Google Drive Link.'; }
+                return;
+            }
+            if (hint) { hint.classList.remove('error-hint'); hint.textContent = `Selected: ${file.name} (${this.formatBytes(file.size)})`; }
+        }
+
+        renderPostMediaHTML(p) {
+            const mediaId = parseInt(p.media_id, 10) || 0;
+            if (mediaId > 0) {
+                const url = `media.php?id=${mediaId}`, dlUrl = `media.php?id=${mediaId}&download=1`;
+                const mime = String(p.media_mime || ''), name = this.escape(p.media_name || 'Attached Media');
+                const size = p.media_size ? ` (${this.formatBytes(parseInt(p.media_size, 10))})` : '';
+                if (mime.startsWith('image/')) return `<div class="media-preview-box"><a href="${url}" target="_blank" rel="noopener noreferrer"><img src="${url}" alt="${name}" class="media-preview-img" loading="lazy"></a><div class="media-preview-actions"><a href="${url}" target="_blank" rel="noopener noreferrer" class="gdrive-btn">🖼️ Open Full Image</a><a href="${dlUrl}" class="gdrive-btn">⬇ Download${size}</a></div></div>`;
+                if (mime.startsWith('video/')) return `<div class="media-preview-box"><video class="media-preview-video" controls playsinline preload="metadata" src="${url}"></video><div class="media-preview-actions"><a href="${dlUrl}" class="gdrive-btn">⬇ Download Video${size}</a></div></div>`;
+                return `<div class="media-preview-box"><div class="media-preview-actions"><a href="${url}" target="_blank" rel="noopener noreferrer" class="gdrive-btn">📄 View Attachment: ${name}${size}</a><a href="${dlUrl}" class="gdrive-btn">⬇ Download</a></div></div>`;
+            }
+            if (p.gdrive_link) return `<div style="margin-bottom:15px;"><a href="${this.escape(p.gdrive_link)}" target="_blank" rel="noopener noreferrer" class="gdrive-btn">📁 View Media (Drive)</a></div>`;
+            return '';
+        }
+
+        createStockColorPin(color = '#2563eb') {
+            const pinSvg = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 25 41" width="25" height="41"><path fill="${color}" stroke="#ffffff" stroke-width="1.2" d="M12.5 0C5.596 0 0 5.596 0 12.5c0 9.375 12.5 28.5 12.5 28.5S25 21.875 25 12.5C25 5.596 19.404 0 12.5 0z"/><circle cx="12.5" cy="12.5" r="4.5" fill="#ffffff" opacity="0.95"/></svg>`;
+            return L.divIcon({ className: 'stock-pin-wrapper', html: pinSvg, iconSize: [25, 41], iconAnchor: [12.5, 41], popupAnchor: [0, -36] });
+        }
+
+        async request(action, method = 'GET', body = null) {
+            const url = method === 'GET' ? `${this.api}?action=${action}` : this.api;
+            const options = { method };
+            if (method === 'POST') {
+                if (!(body instanceof FormData)) body = new FormData();
+                if (!body.has('action')) body.append('action', action);
+                options.body = body;
+            }
+            const res = await fetch(url, options);
+            if (this.handleUnauthorized(res)) return { status: 'error', message: 'Unauthorized.' };
+            return await res.json();
+        }
+
+        initDashboardMap() {
+            this.dashboardMap = L.map('dashboardMap').setView(this.coords, 15);
+            L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', { maxZoom: 19 }).addTo(this.dashboardMap);
+            this.drawSanMiguelBoundary(this.dashboardMap);
+            this.clusterGroup = L.markerClusterGroup({ maxClusterRadius: 45, spiderfyOnMaxZoom: true, showCoverageOnHover: false, zoomToBoundsOnClick: true });
+            this.dashboardMap.addLayer(this.clusterGroup);
+        }
+
+        buildFilterParams(params) {
+            if (this.activeSearchQuery) params.set('search', this.activeSearchQuery);
+            if (this.organizerFilters.type_id !== 'all') params.set('type_id', this.organizerFilters.type_id);
+            if (this.organizerFilters.status !== 'all') params.set('status', this.organizerFilters.status);
+            if (this.organizerFilters.timeframe !== 'all') params.set('timeframe', this.organizerFilters.timeframe);
+            if (this.organizerFilters.verification !== 'all') params.set('verification', this.organizerFilters.verification);
+        }
+
+        async loadFeedCounts() {
+            const d = await this.request('get_feed_counts');
+            if (d.status === 'success' && d.counts) {
+                const c = d.counts, setTxt = (id, val) => { const el = document.getElementById(id); if (el) el.textContent = val ?? 0; };
+                setTxt('orgCntVerifAll', c.verification?.all); setTxt('orgCntVerified', c.verification?.verified); setTxt('orgCntUnverified', c.verification?.unverified);
+                setTxt('orgCntStatusAll', c.status?.all); setTxt('orgCntUnaddressed', c.status?.unaddressed); setTxt('orgCntAcknowledged', c.status?.acknowledged);
+                setTxt('orgCntOngoing', c.status?.ongoing); setTxt('orgCntHalted', c.status?.halted); setTxt('orgCntResolved', c.status?.resolved);
+                setTxt('orgCntTimeAll', c.timeframe?.all); setTxt('orgCntToday', c.timeframe?.today); setTxt('orgCntWeek', c.timeframe?.week);
+                setTxt('orgCntMonth', c.timeframe?.month); setTxt('orgCntYear', c.timeframe?.year); setTxt('orgCntTypeAll', c.all);
+                if (Array.isArray(c.types)) c.types.forEach(t => setTxt(`orgCntType_${t.type_id}`, t.count));
+            }
+        }
+
+        async loadMapPins() {
+            const params = new URLSearchParams(); params.set('action', 'get_pins'); this.buildFilterParams(params);
+            const res = await fetch(`${this.api}?${params.toString()}`);
+            if (this.handleUnauthorized(res)) return;
+            const d = await res.json();
+            if (d.status === 'success' && d.pins) {
+                this.clusterGroup.clearLayers(); this.mapMarkers = {};
+                d.pins.forEach(p => {
+                    const lat = parseFloat(p.latitude), lng = parseFloat(p.longitude);
+                    if (isNaN(lat) || isNaN(lng)) return;
+                    const uniqueKey = `${p.origin_table}_${p.post_id}`;
+                    const marker = L.marker([lat, lng], { icon: this.createStockColorPin(p.pin_color || '#2563eb') });
+                    marker.bindPopup(`<strong>${this.escape(p.title)}</strong><br>Category: ${this.escape(p.type_name || 'General')}<br>Status: ${this.escape(p.status)}`, { autoPan: false });
+                    marker.on('click', () => this.focusPostCard(p.post_id, p.origin_table));
+                    this.clusterGroup.addLayer(marker); this.mapMarkers[uniqueKey] = marker;
+                });
+            }
+        }
+
+        setOrganizerFilter(dimension, value) {
+            this.organizerFilters[dimension] = String(value);
+            this.syncSelectsFromFilters(); this.syncOrganizerButtonsFromFilters();
+            this.loadMapPins(); this.resetAndReloadFeed();
+        }
+
+        syncSelectsFromFilters() {
+            if (document.getElementById('filterType')) document.getElementById('filterType').value = this.organizerFilters.type_id;
+            if (document.getElementById('filterStatus')) document.getElementById('filterStatus').value = this.organizerFilters.status;
+            if (document.getElementById('filterTime')) document.getElementById('filterTime').value = this.organizerFilters.timeframe;
+            if (document.getElementById('filterVerification')) document.getElementById('filterVerification').value = this.organizerFilters.verification;
+        }
+
+        syncFiltersFromSelects() {
+            this.organizerFilters.type_id = document.getElementById('filterType')?.value || 'all';
+            this.organizerFilters.status = document.getElementById('filterStatus')?.value || 'all';
+            this.organizerFilters.timeframe = document.getElementById('filterTime')?.value || 'all';
+            this.organizerFilters.verification = document.getElementById('filterVerification')?.value || 'all';
+        }
+
+        syncOrganizerButtonsFromFilters() {
+            document.querySelectorAll('#orgVerificationRow .feed-tab-btn').forEach(btn => btn.classList.toggle('active', btn.getAttribute('data-org-verif') === this.organizerFilters.verification));
+            document.querySelectorAll('#orgStatusRow .feed-tab-btn').forEach(btn => btn.classList.toggle('active', btn.getAttribute('data-org-status') === this.organizerFilters.status));
+            document.querySelectorAll('#orgTimeframeRow .feed-tab-btn').forEach(btn => btn.classList.toggle('active', btn.getAttribute('data-org-time') === this.organizerFilters.timeframe));
+            document.querySelectorAll('#orgTypeRow .feed-tab-btn').forEach(btn => btn.classList.toggle('active', btn.getAttribute('data-org-type') === String(this.organizerFilters.type_id)));
+        }
+
+        panToPost(lat, lng, uniqueKey) {
+            const nLat = parseFloat(lat), nLng = parseFloat(lng);
+            if (isNaN(nLat) || isNaN(nLng)) return;
+            this.switchView('dashboard');
+            document.getElementById('dashboardMap')?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+            setTimeout(() => {
+                this.dashboardMap.invalidateSize({ animate: false });
+                const marker = this.mapMarkers[uniqueKey];
+                this.dashboardMap.setView([nLat, nLng], 16, { animate: false });
+                if (marker && this.clusterGroup) this.clusterGroup.zoomToShowLayer(marker, () => marker.openPopup());
+            }, 180);
+        }
+
+        async focusPostCard(postId, originTable) {
+            const uniqueKey = `${originTable}_${postId}`;
+            const dashContainer = document.getElementById('dashboardFeedContainer'), fullContainer = document.getElementById('fullFeedContainer');
+            let card = dashContainer?.querySelector(`#post-card-${uniqueKey}`) || null;
+            if (!card) {
+                const res = await fetch(`${this.api}?action=get_single_post&post_id=${encodeURIComponent(postId)}&origin_table=${encodeURIComponent(originTable)}`);
+                if (this.handleUnauthorized(res)) return;
+                const d = await res.json();
+                if (d.status === 'success' && d.post) {
+                    if (this.postsData.length === 0) { if (dashContainer) dashContainer.innerHTML = ''; if (fullContainer) fullContainer.innerHTML = ''; }
+                    if (!this.seenPostKeys.has(uniqueKey)) { this.seenPostKeys.add(uniqueKey); this.postsData.unshift(d.post); }
+                    const cardHtml = this.createPostCardHTML(d.post, 'feed');
+                    if (dashContainer && !dashContainer.querySelector(`#post-card-${uniqueKey}`)) dashContainer.insertAdjacentHTML('afterbegin', cardHtml);
+                    if (fullContainer && !fullContainer.querySelector(`#post-card-${uniqueKey}`)) fullContainer.insertAdjacentHTML('afterbegin', cardHtml);
+                    card = dashContainer?.querySelector(`#post-card-${uniqueKey}`) || null;
+                }
+            }
+            if (card) setTimeout(() => { card.scrollIntoView({ behavior: 'smooth', block: 'center' }); card.classList.add('highlighted'); setTimeout(() => card.classList.remove('highlighted'), 2500); }, 150);
+        }
+
+        initPickerMap() {
+            if (this.pickerMap) return;
+            this.pickerMap = L.map('pickerMap').setView(this.coords, 14);
+            L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', { maxZoom: 19 }).addTo(this.pickerMap);
+            this.drawSanMiguelBoundary(this.pickerMap);
+            this.pickerMap.on('click', (e) => this.setPickerCoordinates(e.latlng.lat, e.latlng.lng, false));
+        }
+
+        setPickerCoordinates(lat, lng, pan = true) {
+            const nLat = parseFloat(lat), nLng = parseFloat(lng);
+            if (isNaN(nLat) || isNaN(nLng)) return;
+            if (!this.isPointInSanMiguel(nLat, nLng)) {
+                alert('Selected location is outside the Barangay San Miguel boundary.');
+                if (this.pickerMarker) { const prev = this.pickerMarker.getLatLng(); document.getElementById('inputLat').value = prev.lat.toFixed(6); document.getElementById('inputLng').value = prev.lng.toFixed(6); this.pickerMarker.setLatLng(prev); }
+                return;
+            }
+            document.getElementById('inputLat').value = nLat.toFixed(6); document.getElementById('inputLng').value = nLng.toFixed(6);
+            if (!this.pickerMarker) {
+                this.pickerMarker = L.marker([nLat, nLng], { icon: this.createStockColorPin('#2563eb'), draggable: true }).addTo(this.pickerMap);
+                this.pickerMarker.on('dragend', (e) => {
+                    const p = e.target.getLatLng();
+                    if (!this.isPointInSanMiguel(p.lat, p.lng)) { alert('Marker cannot be placed outside Barangay San Miguel.'); e.target.setLatLng([parseFloat(document.getElementById('inputLat').value) || this.coords[0], parseFloat(document.getElementById('inputLng').value) || this.coords[1]]); return; }
+                    document.getElementById('inputLat').value = p.lat.toFixed(6); document.getElementById('inputLng').value = p.lng.toFixed(6);
+                });
+            } else this.pickerMarker.setLatLng([nLat, nLng]);
+            if (pan && this.pickerMap) this.pickerMap.setView([nLat, nLng], 15);
+        }
+
+        syncInputsToPickerMap() { const lat = parseFloat(document.getElementById('inputLat').value), lng = parseFloat(document.getElementById('inputLng').value); if (!isNaN(lat) && !isNaN(lng)) this.setPickerCoordinates(lat, lng, true); }
+        fetchGPS() { if (navigator.geolocation) navigator.geolocation.getCurrentPosition((p) => this.setPickerCoordinates(p.coords.latitude, p.coords.longitude, true), () => alert('Could not fetch GPS.')); }
+
+        initEditPickerMap() {
+            if (this.editPickerMap) return;
+            this.editPickerMap = L.map('editPickerMap').setView(this.coords, 14);
+            L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', { maxZoom: 19 }).addTo(this.editPickerMap);
+            this.drawSanMiguelBoundary(this.editPickerMap);
+            this.editPickerMap.on('click', (e) => this.setEditPickerCoordinates(e.latlng.lat, e.latlng.lng, false));
+        }
+
+        setEditPickerCoordinates(lat, lng, pan = true) {
+            const nLat = parseFloat(lat), nLng = parseFloat(lng);
+            if (isNaN(nLat) || isNaN(nLng)) return;
+            if (!this.isPointInSanMiguel(nLat, nLng)) {
+                alert('Selected location is outside the Barangay San Miguel boundary.');
+                if (this.editPickerMarker) { const prev = this.editPickerMarker.getLatLng(); document.getElementById('editInputLat').value = prev.lat.toFixed(6); document.getElementById('editInputLng').value = prev.lng.toFixed(6); this.editPickerMarker.setLatLng(prev); }
+                return;
+            }
+            document.getElementById('editInputLat').value = nLat.toFixed(6); document.getElementById('editInputLng').value = nLng.toFixed(6);
+            if (!this.editPickerMarker) {
+                this.editPickerMarker = L.marker([nLat, nLng], { icon: this.createStockColorPin('#2563eb'), draggable: true }).addTo(this.editPickerMap);
+                this.editPickerMarker.on('dragend', (e) => {
+                    const p = e.target.getLatLng();
+                    if (!this.isPointInSanMiguel(p.lat, p.lng)) { alert('Marker cannot be placed outside Barangay San Miguel.'); e.target.setLatLng([parseFloat(document.getElementById('editInputLat').value) || this.coords[0], parseFloat(document.getElementById('editInputLng').value) || this.coords[1]]); return; }
+                    document.getElementById('editInputLat').value = p.lat.toFixed(6); document.getElementById('editInputLng').value = p.lng.toFixed(6);
+                });
+            } else this.editPickerMarker.setLatLng([nLat, nLng]);
+            if (pan && this.editPickerMap) this.editPickerMap.setView([nLat, nLng], 15);
+        }
+
+        syncEditInputsToPickerMap() { const lat = parseFloat(document.getElementById('editInputLat').value), lng = parseFloat(document.getElementById('editInputLng').value); if (!isNaN(lat) && !isNaN(lng)) this.setEditPickerCoordinates(lat, lng, true); }
+        fetchEditGPS() { if (navigator.geolocation) navigator.geolocation.getCurrentPosition((p) => this.setEditPickerCoordinates(p.coords.latitude, p.coords.longitude, true), () => alert('Could not fetch GPS.')); }
+
+        openEditPostModal(postId, originTable) {
+            document.getElementById('editPostAlert').style.display = 'none';
+            const key = `${originTable}_${postId}`;
+            let post = this.postsData.find(item => `${item.origin_table}_${item.post_id}` === key) || this.cachedVotedPosts.find(item => `${item.origin_table}_${item.post_id}` === key);
+            if (!post) { alert('Could not retrieve post data.'); return; }
+            document.getElementById('editPostId').value = post.post_id; document.getElementById('editPostOrigin').value = originTable;
+            document.getElementById('editTitle').value = post.title || ''; document.getElementById('editTypeId').value = post.type_id || '';
+            document.getElementById('editDescription').value = post.description || ''; document.getElementById('editGdriveInput').value = post.gdrive_link || '';
+            document.getElementById('editMediaFileInput').value = ''; document.getElementById('editStakeholders').value = post.stakeholders || '';
+            document.getElementById('editInputLat').value = post.latitude || ''; document.getElementById('editInputLng').value = post.longitude || '';
+            const hasDbMedia = (parseInt(post.media_id, 10) || 0) > 0;
+            this.editHasExistingUpload = hasDbMedia;
+            this.switchMediaOption('edit', hasDbMedia ? 'upload' : 'gdrive', hasDbMedia);
+            this.openModal('editPostModal'); this.initEditPickerMap();
+            setTimeout(() => { this.editPickerMap.invalidateSize(); if (!isNaN(parseFloat(post.latitude)) && !isNaN(parseFloat(post.longitude))) this.setEditPickerCoordinates(post.latitude, post.longitude, true); }, 250);
+        }
+
+        async handleEditPostSubmit(e) {
+            e.preventDefault();
+            const alertEl = document.getElementById('editPostAlert'), submitBtn = document.getElementById('btnSubmitEditPost');
+            alertEl.style.display = 'none';
+            const lat = parseFloat(document.getElementById('editInputLat').value), lng = parseFloat(document.getElementById('editInputLng').value);
+            if (isNaN(lat) || isNaN(lng) || !this.isPointInSanMiguel(lat, lng)) { alertEl.className = 'alert error'; alertEl.textContent = 'Selected location must be inside Barangay San Miguel.'; alertEl.style.display = 'block'; return; }
+            if (submitBtn) { submitBtn.disabled = true; submitBtn.textContent = 'Saving...'; }
+            const d = await this.request('edit_post', 'POST', new FormData(e.target));
+            if (submitBtn) { submitBtn.disabled = false; submitBtn.textContent = 'Save Changes'; }
+            if (d.status === 'success' && d.post) {
+                alert('Post updated successfully!');
+                const key = `${document.getElementById('editPostOrigin').value}_${document.getElementById('editPostId').value}`;
+                const idx = this.postsData.findIndex(item => `${item.origin_table}_${item.post_id}` === key);
+                if (idx !== -1) { Object.assign(this.postsData[idx], d.post); this.replaceMatchingPostCards(key, this.postsData[idx]); }
+                this.loadFeedCounts(); this.loadMapPins();
+                if (document.getElementById('paneMyPosts').classList.contains('active')) this.loadProfileSectionData('myPosts');
+                this.closeModal('editPostModal');
+            } else { alertEl.className = 'alert error'; alertEl.textContent = d.message || 'Error updating post.'; alertEl.style.display = 'block'; }
+        }
+
+        replaceMatchingPostCards(key, postObj) {
+            document.querySelectorAll(`[id="post-card-${key}"]`).forEach(card => {
+                if (card.closest('#myPostsList') || card.closest('#myVotesList')) return;
+                const tmp = document.createElement('div'); tmp.innerHTML = this.createPostCardHTML(postObj, 'feed');
+                card.replaceWith(tmp.firstElementChild);
+            });
+        }
+
+        switchView(view) {
+            this.closeMobileMenu(); this.closeAllReportMenus();
+            document.querySelectorAll('.view-section').forEach(el => el.classList.remove('active'));
+            document.querySelectorAll('.nav-tab-btn').forEach(el => el.classList.remove('active'));
+            const cap = view.charAt(0).toUpperCase() + view.slice(1);
+            document.getElementById(`tabNav${cap}`)?.classList.add('active');
+            document.getElementById(`view${cap}`)?.classList.add('active');
+            document.getElementById('topbarPageTitle').textContent = { dashboard: 'Dashboard & Map', feed: 'Community Feed', profile: 'User Profile' }[view] || 'PWDB Portal';
+            if (view === 'dashboard' && this.dashboardMap) setTimeout(() => this.dashboardMap.invalidateSize({ animate: false }), 200);
+            if (view === 'profile') this.loadProfileSectionData('myPosts');
+        }
+
+        switchProfileTab(tab, e) {
+            this.closeAllReportMenus();
+            document.querySelectorAll('.profile-nav-item').forEach(el => el.classList.remove('active'));
+            document.querySelectorAll('.profile-tab-pane').forEach(el => el.classList.remove('active'));
+            e.target.classList.add('active');
+            document.getElementById(`pane${tab.charAt(0).toUpperCase() + tab.slice(1)}`)?.classList.add('active');
+            this.loadProfileSectionData(tab);
+        }
+
+        initInfiniteScroll() {
+            this.scrollObservers.forEach(obs => obs.disconnect()); this.scrollObservers = [];
+            [document.getElementById('dashFeedSentinel'), document.getElementById('fullFeedSentinel')].forEach(sentinel => {
+                if (!sentinel) return;
+                const obs = new IntersectionObserver((entries) => { if (entries[0].isIntersecting && this.hasMore && !this.isLoading) this.loadNextFeedChunk(); }, { rootMargin: '250px' });
+                obs.observe(sentinel); this.scrollObservers.push(obs);
+            });
+        }
+
+        buildFeedQueryString() {
+            const params = new URLSearchParams(); params.set('action', 'get_feed');
+            if (this.lastCursor) { params.set('cursor_created_at', this.lastCursor.created_at); params.set('cursor_post_id', this.lastCursor.post_id); if (this.lastCursor.origin_table) params.set('cursor_origin', this.lastCursor.origin_table); }
+            this.buildFilterParams(params); return params.toString();
+        }
+
+        async loadNextFeedChunk() {
+            if (this.isLoading || !this.hasMore) return;
+            this.isLoading = true; this.toggleSpinners(true);
+            try {
+                const res = await fetch(`${this.api}?${this.buildFeedQueryString()}`);
+                if (this.handleUnauthorized(res)) return;
+                const data = await res.json();
+                if (data.status === 'success') {
+                    this.hasMore = !!data.has_more; this.lastCursor = data.next_cursor || null;
+                    const newPosts = [];
+                    (data.posts || []).forEach(p => { const k = `${p.origin_table}_${p.post_id}`; if (!this.seenPostKeys.has(k)) { this.seenPostKeys.add(k); this.postsData.push(p); newPosts.push(p); } });
+                    this.appendCardsToFeed(newPosts);
+                    if (!this.hasMore) this.toggleEndOfFeed(true);
+                }
+            } finally { this.isLoading = false; this.toggleSpinners(false); }
+        }
+
+        resetAndReloadFeed() {
+            this.postsData = []; this.seenPostKeys.clear(); this.lastCursor = null; this.hasMore = true; this.isLoading = false;
+            document.getElementById('dashboardFeedContainer').innerHTML = ''; document.getElementById('fullFeedContainer').innerHTML = '';
+            this.toggleEndOfFeed(false); this.loadNextFeedChunk();
+        }
+
+        appendCardsToFeed(posts) {
+            const dash = document.getElementById('dashboardFeedContainer'), full = document.getElementById('fullFeedContainer');
+            if (this.postsData.length === 0) { const empty = `<div class="post-card" style="text-align:center; color:#64748b;">No active posts found matching your criteria.</div>`; dash.innerHTML = empty; full.innerHTML = empty; return; }
+            if (!posts.length) return;
+            const html = posts.map(p => this.createPostCardHTML(p, 'feed')).join('');
+            dash.insertAdjacentHTML('beforeend', html); full.insertAdjacentHTML('beforeend', html);
+        }
+
+        toggleSpinners(show) { ['dashFeedSpinner', 'fullFeedSpinner'].forEach(id => { const el = document.getElementById(id); if (el) el.style.display = show ? 'block' : 'none'; }); }
+        toggleEndOfFeed(show) { const disp = show && this.postsData.length > 0 ? 'block' : 'none'; ['dashFeedEndOfFeed', 'fullFeedEndOfFeed'].forEach(id => { const el = document.getElementById(id); if (el) el.style.display = disp; }); }
+
+        openSearch(source) { document.getElementById(source === 'dash' ? 'dashSearchTrigger' : 'feedSearchTrigger').style.display = 'none'; document.getElementById(source === 'dash' ? 'dashSearchBox' : 'feedSearchBox').classList.add('active'); const inp = document.getElementById(source === 'dash' ? 'dashSearchInput' : 'feedSearchInput'); inp.value = this.activeSearchQuery; inp.focus(); }
+        closeSearch(source) { document.getElementById(source === 'dash' ? 'dashSearchBox' : 'feedSearchBox')?.classList.remove('active'); document.getElementById(source === 'dash' ? 'dashSearchTrigger' : 'feedSearchTrigger').style.display = 'inline-flex'; const inp = document.getElementById(source === 'dash' ? 'dashSearchInput' : 'feedSearchInput'); if (inp) inp.value = ''; if (this.activeSearchQuery !== '') { this.activeSearchQuery = ''; this.syncSearchTriggerLabels(); this.loadMapPins(); this.resetAndReloadFeed(); } }
+        handleSearchKey(e, source) { if (e.key === 'Enter') { e.preventDefault(); this.executeSearch(source); } else if (e.key === 'Escape') this.closeSearch(source); }
+        executeSearch(source) { this.activeSearchQuery = (document.getElementById(source === 'dash' ? 'dashSearchInput' : 'feedSearchInput')?.value || '').trim(); this.syncSearchTriggerLabels(); this.loadMapPins(); this.resetAndReloadFeed(); }
+        syncSearchTriggerLabels() { ['dashSearchTrigger', 'feedSearchTrigger'].forEach(id => { const btn = document.getElementById(id); if (btn) { btn.textContent = this.activeSearchQuery ? `🔍 "${this.activeSearchQuery}"` : '🔍 Search by Title'; btn.classList.toggle('has-query', !!this.activeSearchQuery); } }); }
+        handleFilterChange() { this.syncFiltersFromSelects(); this.syncOrganizerButtonsFromFilters(); this.loadMapPins(); this.resetAndReloadFeed(); }
+        resetFeedFilters() { this.activeSearchQuery = ''; this.syncSearchTriggerLabels(); this.organizerFilters = { verification: 'all', status: 'all', timeframe: 'all', type_id: 'all' }; this.syncSelectsFromFilters(); this.syncOrganizerButtonsFromFilters(); this.loadMapPins(); this.resetAndReloadFeed(); }
+
+        createPostCardHTML(p, context = 'feed') {
+            const stClass = `badge-status-${String(p.status || '').toLowerCase().replace(/[^a-z]/g, '')}`;
+            const verClass = (p.verification_state === 'verified' || p.verification_state === 'resolved') ? 'badge-verified' : ((p.verification_state === 'dismissed' || p.verification_state === 'rejected') ? 'badge-dismissed' : 'badge-unverified');
+            const uniqueKey = `${p.origin_table || 'unverified'}_${p.post_id}`;
+            const postAuthorId = parseInt(p.user_id, 10), isManager = (p.author_role === 'manager' || postAuthorId === 0);
+            const isOwnPost = (!isManager && postAuthorId === this.currentUserId), canReportAuthor = (!isManager && postAuthorId > 0 && !isOwnPost);
+            const canEditPost = isOwnPost && p.origin_table !== 'completed' && p.origin_table !== 'rejected' && p.origin_table !== 'dismissed';
+            const authorText = isManager ? 'Official Manager Notice' : `@${this.escape(p.author_username || 'Citizen')}`;
+            let extraBanner = '';
+            if (context === 'my_posts' && p.stage) extraBanner = `<div style="margin-bottom:10px;"><span class="badge badge-stage">${this.escape(p.stage.toUpperCase())}</span></div>`;
+            else if (context === 'votes') extraBanner = `<div style="margin-bottom:10px;"><span class="badge ${parseInt(p.user_vote, 10) === 1 ? 'badge-verified' : 'badge-dismissed'}">${parseInt(p.user_vote, 10) === 1 ? '👍 YOU UPVOTED THIS' : '👎 YOU DOWNVOTED THIS'}</span></div>`;
+            const isInteractive = (p.origin_table !== 'pending' && p.origin_table !== 'rejected' && p.origin_table !== 'dismissed'), userVote = parseInt(p.user_vote, 10) || 0;
+
+            return `
+                <div class="post-card" id="post-card-${uniqueKey}">
+                    ${extraBanner}
+                    <div class="post-header"><div class="post-title">${this.escape(p.title)}</div><div>${isManager ? `<span class="badge badge-manager">By Manager</span>` : ''}<span class="badge ${verClass}">${this.escape(p.verification_state)}</span></div></div>
+                    <div class="post-meta">
+                        <span class="badge badge-author">Author: ${authorText}${isOwnPost ? ' (You)' : ''}</span>
+                        <span class="badge badge-type" style="background:${p.pin_color || '#2563eb'};">${this.escape(p.type_name || 'General')}</span>
+                        <span class="badge ${stClass}">Status: ${this.escape(p.status)}</span>
+                        <span style="color:#64748b; font-size:11px; margin-left:auto;">${p.created_at}</span>
+                    </div>
+                    <div class="post-description">${this.escape(p.description)}</div>
+                    ${p.explanation ? `<div class="post-explanation"><strong>Note:</strong> ${this.escape(p.explanation)}</div>` : ''}
+                    ${this.renderPostMediaHTML(p)}
+                    ${isInteractive ? `
+                        <div class="post-actions">
+                            <div style="display:flex; gap:8px; flex-wrap:wrap;">
+                                <button type="button" class="btn-action btn-icon-stat ${userVote === 1 ? 'active-up' : ''}" onclick="UserApp.handleVote(${p.post_id}, '${p.origin_table}', 1)">▲ <span>${p.upvotes || 0}</span></button>
+                                <button type="button" class="btn-action btn-icon-stat ${userVote === -1 ? 'active-down' : ''}" onclick="UserApp.handleVote(${p.post_id}, '${p.origin_table}', -1)">▼ <span>${p.downvotes || 0}</span></button>
+                                <button type="button" class="btn-action btn-icon-stat" onclick="UserApp.openTestifyModal(${p.post_id}, '${p.origin_table}')">💬 <span>${p.testimonies_count || 0}</span></button>
+                            </div>
+                            <div style="display:flex; gap:8px; flex-wrap:wrap;">
+                                <button type="button" class="btn-action" onclick="UserApp.panToPost(${p.latitude}, ${p.longitude}, '${uniqueKey}')">📍 Show on Map</button>
+                                ${canEditPost ? `<button type="button" class="btn-action btn-edit" onclick="UserApp.openEditPostModal(${p.post_id}, '${p.origin_table}')">✏️ Edit Post</button>` : ''}
+                                ${!isOwnPost ? `<div class="report-dropdown-wrap"><button type="button" class="btn-action btn-report btn-report-toggle" aria-expanded="false" onclick="UserApp.toggleReportMenu(event, this)">🚩 Report ▾</button><div class="report-dropdown-menu"><button type="button" class="report-dropdown-item" onclick="UserApp.openReportPostModal(${p.post_id}, '${p.origin_table}')">🚩 Report Post</button>${canReportAuthor ? `<button type="button" class="report-dropdown-item" data-user-id="${postAuthorId}" data-username="${this.escape(p.author_username)}" onclick="UserApp.handleReportAuthorClick(this)">👤 Report Author / Account</button>` : ''}</div></div>` : `<button type="button" class="btn-action btn-disabled" disabled>🚩 Report (You)</button>`}
+                            </div>
+                        </div>` : (canEditPost ? `<div class="post-actions" style="justify-content: flex-end;"><button type="button" class="btn-action btn-edit" onclick="UserApp.openEditPostModal(${p.post_id}, '${p.origin_table}')">✏️ Edit Post</button></div>` : '')}
+                </div>`;
+        }
+
+        async handleVote(id, originTable, vote) {
+            const key = `${originTable}_${id}`; if (this.votingLocks.has(key)) return; this.votingLocks.add(key);
+            try {
+                const fd = new FormData(); fd.append('post_id', id); fd.append('post_origin_table', originTable); fd.append('vote_type', vote);
+                const d = await this.request('vote', 'POST', fd);
+                if (d.status === 'success') {
+                    const post = this.postsData.find(item => `${item.origin_table}_${item.post_id}` === key);
+                    if (post) { post.upvotes = d.upvotes; post.downvotes = d.downvotes; post.user_vote = d.user_vote; this.replaceMatchingPostCards(key, post); }
+                    if (document.getElementById('paneMyPosts').classList.contains('active')) this.loadProfileSectionData('myPosts');
+                    if (document.getElementById('paneMyVotes').classList.contains('active')) this.loadProfileSectionData('myVotes');
+                }
+            } finally { this.votingLocks.delete(key); }
+        }
+
+        async openTestifyModal(id, originTable) { this.closeAllReportMenus(); document.getElementById('testifyPostId').value = id; document.getElementById('testifyPostOrigin').value = originTable; this.activeTestimonyStance = 'for'; this.openModal('testifyModal'); await this.loadTestimonies(id, originTable); }
+        async loadTestimonies(postId, originTable) {
+            const res = await fetch(`${this.api}?action=get_testimonies&post_id=${postId}&post_origin_table=${encodeURIComponent(originTable)}`);
+            if (this.handleUnauthorized(res)) return;
+            const data = await res.json();
+            if (data.status === 'success') {
+                this.currentTestimonies = data.testimonies || []; const s = data.stats || { total: 0, for: 0, against: 0, for_pct: 0, against_pct: 0 };
+                document.getElementById('labelForRatio').textContent = `For: ${s.for} (${s.for_pct}%)`; document.getElementById('labelAgainstRatio').textContent = `Against: ${s.against} (${s.against_pct}%)`;
+                document.getElementById('countTabFor').textContent = s.for; document.getElementById('countTabAgainst').textContent = s.against;
+                document.getElementById('barForRatio').style.width = s.total ? `${s.for_pct}%` : '50%'; document.getElementById('barAgainstRatio').style.width = s.total ? `${s.against_pct}%` : '50%';
+                this.renderTestimoniesTab();
+            }
+        }
+        switchTestimonyTab(stance) { this.activeTestimonyStance = stance; document.getElementById('tabTestimoniesFor').classList.toggle('active', stance === 'for'); document.getElementById('tabTestimoniesAgainst').classList.toggle('active', stance === 'against'); this.renderTestimoniesTab(); }
+        renderTestimoniesTab() {
+            const container = document.getElementById('testimoniesFeedList'), filtered = this.currentTestimonies.filter(t => t.stance === this.activeTestimonyStance);
+            container.innerHTML = filtered.length ? filtered.map(t => `<div class="testimony-card"><div class="testimony-header"><div><strong>@${this.escape(t.username)}</strong> <span class="badge-stance-${t.stance}">${t.stance.toUpperCase()}</span></div>${parseInt(t.user_id, 10) !== this.currentUserId ? `<button type="button" class="btn-testimony-report" onclick="UserApp.openReportTestimonyModal(${t.testimony_id})">🚩 Report</button>` : '<span style="color:#64748b;">(You)</span>'}</div><div>${this.escape(t.statement)}</div><small style="color:#64748b;">${t.created_at}</small></div>`).join('') : '<div style="text-align:center; color:#64748b; padding:15px;">No testimonies yet.</div>';
+        }
+        async handleTestifySubmit(e) { e.preventDefault(); const postId = document.getElementById('testifyPostId').value, originTable = document.getElementById('testifyPostOrigin').value; const d = await this.request('add_testimony', 'POST', new FormData(e.target)); if (d.status === 'success') { e.target.reset(); await this.loadTestimonies(postId, originTable); } else alert(d.message); }
+
+        openReportPostModal(id, originTable) { this.closeAllReportMenus(); document.getElementById('reportType').value = 'post'; document.getElementById('reportTargetId').value = id; document.getElementById('reportPostOrigin').value = originTable; document.getElementById('reportModalTitle').textContent = 'Report Post Content'; this.openModal('reportModal'); }
+        openReportTestimonyModal(id) { this.closeAllReportMenus(); document.getElementById('reportType').value = 'testimony'; document.getElementById('reportTargetId').value = id; document.getElementById('reportModalTitle').textContent = 'Report Testimony'; this.openModal('reportModal'); }
+        handleReportAuthorClick(btn) { this.closeAllReportMenus(); this.openReportUserModal(parseInt(btn.dataset.userId, 10), btn.dataset.username); }
+        openReportUserModal(uid, uname) { document.getElementById('reportType').value = 'user'; document.getElementById('reportTargetId').value = uid; document.getElementById('reportModalTitle').textContent = `Report @${uname}`; this.openModal('reportModal'); }
+
+        async handleReportSubmit(e) {
+            e.preventDefault();
+            const type = document.getElementById('reportType').value, id = document.getElementById('reportTargetId').value, reason = e.target.querySelector('textarea[name="reason"]').value.trim();
+            const fd = new FormData(); fd.append('reason', reason);
+            let action = 'report_post';
+            if (type === 'user') { action = 'report_user'; fd.append('reported_user_id', id); }
+            else if (type === 'testimony') { action = 'report_testimony'; fd.append('testimony_id', id); }
+            else { fd.append('post_id', id); fd.append('post_origin_table', document.getElementById('reportPostOrigin').value); }
+            const d = await this.request(action, 'POST', fd);
+            alert(d.message); if (d.status === 'success') { this.closeModal('reportModal'); e.target.reset(); }
+        }
+
+        openCreatePostModal() { this.closeAllReportMenus(); document.getElementById('createPostAlert').style.display = 'none'; this.switchMediaOption('create', 'upload', false); this.openModal('createPostModal'); this.initPickerMap(); setTimeout(() => this.pickerMap?.invalidateSize(), 250); }
+        async handleCreatePost(e) {
+            e.preventDefault();
+            const alertEl = document.getElementById('createPostAlert'), submitBtn = document.getElementById('btnSubmitCreatePost');
+            alertEl.style.display = 'none';
+            const lat = parseFloat(document.getElementById('inputLat').value), lng = parseFloat(document.getElementById('inputLng').value);
+            if (isNaN(lat) || isNaN(lng) || !this.isPointInSanMiguel(lat, lng)) { alertEl.className = 'alert error'; alertEl.textContent = 'Selected location must be inside Barangay San Miguel.'; alertEl.style.display = 'block'; return; }
+            if (submitBtn) { submitBtn.disabled = true; submitBtn.textContent = 'Submitting...'; }
+            const d = await this.request('create_post', 'POST', new FormData(e.target));
+            alertEl.className = `alert ${d.status === 'success' ? 'success' : 'error'}`; alertEl.textContent = d.message; alertEl.style.display = 'block';
+            if (submitBtn) { submitBtn.disabled = false; submitBtn.textContent = 'Submit for Review'; }
+            if (d.status === 'success') { e.target.reset(); if (this.pickerMarker) { this.pickerMap.removeLayer(this.pickerMarker); this.pickerMarker = null; } setTimeout(() => this.closeModal('createPostModal'), 1500); }
+        }
+
+        async loadProfileSectionData(sec) {
+            if (sec === 'myPosts') { const d = await this.request('get_my_posts'); document.getElementById('myPostsList').innerHTML = d.posts?.length ? d.posts.map(p => this.createPostCardHTML(p, 'my_posts')).join('') : '<div class="post-card" style="text-align:center;">No posts yet.</div>'; }
+            else if (sec === 'myVotes') { const d = await this.request('get_my_votes'); this.cachedVotedPosts = d.voted_posts || []; this.filterMyVotes(); }
+            else if (sec === 'myTestimonies') { const d = await this.request('get_my_testimonies'); this.cachedMyTestimonies = d.testimonies || []; this.filterMyTestimonies(); }
+            else if (sec === 'myReports') { const d = await this.request('get_my_reports'); document.getElementById('myReportsList').innerHTML = d.reports?.length ? d.reports.map(r => `<div class="post-card" style="margin-bottom:10px;"><strong>${this.escape(r.target_type)}</strong> <span class="badge">${this.escape(r.status)}</span><p style="font-size:13px; margin-top:5px;">Reason: ${this.escape(r.reason)}</p><small>${r.reported_at}</small></div>`).join('') : '<p>No reports filed.</p>'; }
+            else if (sec === 'inbox') { const d = await this.request('get_inbox'); document.getElementById('inboxList').innerHTML = d.notifications?.length ? d.notifications.map(n => `<div class="post-card" style="margin-bottom:10px; ${parseInt(n.is_read, 10) === 0 ? 'border-left:4px solid var(--primary);' : ''}"><strong>${this.escape(n.title)}</strong><p style="font-size:13px; margin-top:5px; white-space: pre-line;">${this.escape(n.message)}</p><small>${n.created_at}</small></div>`).join('') : '<p>Inbox empty.</p>'; }
+        }
+
+        filterMyVotes() { const f = document.getElementById('filterVoteStance')?.value || 'all'; const arr = this.cachedVotedPosts.filter(p => f === 'all' || String(p.user_vote) === f); document.getElementById('myVotesList').innerHTML = arr.length ? arr.map(p => this.createPostCardHTML(p, 'votes')).join('') : '<div class="post-card" style="text-align:center;">No voted posts match.</div>'; }
+        filterMyTestimonies() { const f = document.getElementById('filterMyTestimoniesStance')?.value || 'all'; const arr = this.cachedMyTestimonies.filter(t => f === 'all' || t.stance === f); document.getElementById('myTestimoniesList').innerHTML = arr.length ? arr.map(t => `<div class="post-card"><div class="post-header"><div class="post-title">Testimony on: ${this.escape(t.post_title)}</div><span class="badge">${t.stance.toUpperCase()}</span></div><div class="post-description">"${this.escape(t.statement)}"</div><div class="post-actions" style="justify-content:flex-end;"><button type="button" class="btn-action" onclick="UserApp.viewPostFromTestimony(${Number(t.post_id)}, '${this.escape(t.post_origin_table)}')">📄 Jump to Post</button></div></div>`).join('') : '<div class="post-card" style="text-align:center;">No testimonies match.</div>'; }
+        async viewPostFromTestimony(id, origin) { this.switchView('dashboard'); await this.focusPostCard(id, origin); }
+        async handleAccountUpdateRequest(e) { e.preventDefault(); const el = document.getElementById('updateRequestAlert'), d = await this.request('request_account_update', 'POST', new FormData(e.target)); el.className = `alert ${d.status === 'success' ? 'success' : 'error'}`; el.textContent = d.message; el.style.display = 'block'; if (d.status === 'success') e.target.reset(); }
+        async handleDeactivationRequest(e) { e.preventDefault(); if (!confirm('Submit account deactivation request?')) return; const el = document.getElementById('deactivateAlert'), d = await this.request('request_deactivation', 'POST', new FormData(e.target)); el.className = `alert ${d.status === 'success' ? 'success' : 'error'}`; el.textContent = d.message; el.style.display = 'block'; if (d.status === 'success') e.target.reset(); }
+
+        openModal(id) { document.getElementById(id).classList.add('active'); }
+        closeModal(id) { document.getElementById(id).classList.remove('active'); }
+        escape(s) { return String(s || '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]); }
+        bindTelemetry() { document.addEventListener('click', (e) => { const el = e.target.closest('button, a, input[type="submit"]'); if (!el) return; const fd = new FormData(); fd.append('action', 'log_click'); fd.append('element_name', 'USER_PAGE: ' + (el.innerText.trim() || el.id || el.name || el.tagName)); navigator.sendBeacon('auth_handler.php', fd); }); }
+    }
+
+    const UserApp = new UserPortal();
+    document.addEventListener('DOMContentLoaded', () => UserApp.init());
+    </script>
+</body>
+</html>
